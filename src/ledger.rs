@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[cfg(test)]
+mod bench;
 mod rotation;
 use clap::{Args, ValueEnum};
 pub(crate) use rotation::{PAGE_BAD, page_events};
@@ -1069,6 +1071,15 @@ struct BatchSummary {
     window: WindowBucketsOwned,
     /// Burn-rate parts with both cutoffs at zero, so every event counts.
     burn: BurnRateWindow,
+    callers: BTreeMap<String, CallerUsage>,
+}
+
+#[derive(Clone, Default)]
+struct CallerUsage {
+    tokens: u64,
+    // Preserve event order: summing batch subtotals can change the result of
+    // the exact >= comparison at a monthly USD limit.
+    costs: Vec<f64>,
 }
 
 impl WindowBatch {
@@ -1081,18 +1092,32 @@ impl WindowBatch {
             let mut burn = BurnRateWindow::new(0);
             burn.since = 0;
             burn.day_start = 0;
+            let mut callers = BTreeMap::<String, CallerUsage>::new();
             let (mut min_ms, mut max_ms) = (u128::MAX, 0);
             for ev in &self.events {
                 min_ms = min_ms.min(ev.time_unix_ms);
                 max_ms = max_ms.max(ev.time_unix_ms);
                 window.apply(ev);
                 burn.record(ev);
+                if let Some(caller) = ev.caller.as_deref() {
+                    let usage = match callers.get_mut(caller) {
+                        Some(usage) => usage,
+                        None => callers.entry(caller.to_owned()).or_default(),
+                    };
+                    usage.tokens = usage
+                        .tokens
+                        .saturating_add(ev.input_tokens.saturating_add(ev.output_tokens));
+                    if ev.cost_usd != 0.0 {
+                        usage.costs.push(ev.cost_usd);
+                    }
+                }
             }
             BatchSummary {
                 min_ms,
                 max_ms,
                 window,
                 burn,
+                callers,
             }
         }))
     }
@@ -1166,6 +1191,50 @@ impl WindowHistory {
                 summary: std::sync::OnceLock::new(),
             }));
         }
+    }
+
+    /// Budget checks run on every admitted request while holding the ledger
+    /// mutex, so whole batches past the cutoff use their cached totals.
+    /// `by_provider` omits empty names, so an empty provider scans every event.
+    fn budget_since(&self, since: u128, name: &str, caller: bool) -> (u64, f64) {
+        let mut total = (0u64, 0.0f64);
+        self.fold_since(
+            since,
+            |_| caller || !name.is_empty(),
+            |part| match part {
+                WindowPart::Batch(s) if caller => {
+                    if let Some(usage) = s.callers.get(name) {
+                        total.0 = total.0.saturating_add(usage.tokens);
+                        for cost in &usage.costs {
+                            total.1 += cost;
+                        }
+                    }
+                }
+                WindowPart::Batch(s) => {
+                    if let Some(b) = s.window.by_provider.get(name) {
+                        total.0 = total
+                            .0
+                            .saturating_add(b.input_tokens.saturating_add(b.output_tokens));
+                    }
+                }
+                WindowPart::Event(ev) => {
+                    let key = if caller {
+                        ev.caller.as_deref()
+                    } else {
+                        Some(ev.provider.as_str())
+                    };
+                    if key == Some(name) {
+                        total.0 = total
+                            .0
+                            .saturating_add(ev.input_tokens.saturating_add(ev.output_tokens));
+                        if caller {
+                            total.1 += ev.cost_usd;
+                        }
+                    }
+                }
+            },
+        );
+        total
     }
 
     fn since(&self, since: u128) -> impl Iterator<Item = &LedgerEvent> {
@@ -2385,25 +2454,16 @@ impl UsageLedger {
         let state = self.lock_synced(false);
         state
             .window_events
-            .since(window_start_ms)
-            .filter(|e| e.provider == provider)
-            .fold(0u64, |acc, e| {
-                acc.saturating_add(e.input_tokens.saturating_add(e.output_tokens))
-            })
+            .budget_since(window_start_ms, provider, false)
+            .0
     }
 
     /// Returns `(total_tokens, total_cost_usd)` consumed by `caller` since `window_start_ms`.
     pub fn caller_window_usage(&self, caller: &str, window_start_ms: u128) -> (u64, f64) {
         let state = self.lock_synced(false);
-        let mut tokens = 0u64;
-        let mut cost = 0.0f64;
-        for e in state.window_events.since(window_start_ms) {
-            if e.caller.as_deref() == Some(caller) {
-                tokens = tokens.saturating_add(e.input_tokens.saturating_add(e.output_tokens));
-                cost += e.cost_usd;
-            }
-        }
-        (tokens, cost)
+        state
+            .window_events
+            .budget_since(window_start_ms, caller, true)
     }
 
     fn record_event(&self, ev: LedgerEvent) {
@@ -5406,6 +5466,118 @@ mod tests {
         let (a, b, c) = UsageLedger::collect_window_buckets(&history, now);
         let again = UsageLedger::windows_summary_from_parts(a, b, c, &LedgerSnapshot::default());
         assert_eq!(again, fast_windows);
+    }
+
+    /// Cached per-batch budget totals must match a plain event scan for any
+    /// cutoff, including cutoffs inside a batch and out-of-order timestamps.
+    #[test]
+    fn budget_totals_match_plain_scan_for_every_cutoff() {
+        let now: u128 = 1_798_600_000_000 + 7 * 3_600_000;
+        let mut history = WindowHistory::default();
+        let mut events = Vec::new();
+        for i in 0..(WINDOW_BATCH_SIZE * 9 + 37) {
+            // Jitter keeps timestamps out of order inside each batch.
+            let ms = now - 3 * DAY_MS + (i as u128) * 60_000 - (i as u128 % 7) * 90_000;
+            let provider = ["alpha", "beta", ""][i % 3];
+            let caller = [Some("ann"), None, Some("bob"), Some("")][i % 4];
+            let ev: LedgerEvent = serde_json::from_value(json!({
+                "time_unix_ms": ms,
+                "provider": provider,
+                "caller": caller,
+                "agent": "claude",
+                "route": "/v1/messages",
+                "status": 200,
+                "failed": false,
+                "failover": false,
+                "input_bytes": 1,
+                "output_bytes": 1,
+                "input_tokens": if i == 150 || i == 152 { u64::MAX } else { 10 + i as u64 },
+                "output_tokens": 3,
+                "estimated_input_tokens": 0,
+                "estimated_output_tokens": 0,
+                "cost_usd": 0.1,
+            }))
+            .unwrap();
+            let ev = Arc::new(ev);
+            events.push(Arc::clone(&ev));
+            history.push(ev, now);
+        }
+        let first = events.iter().map(|e| e.time_unix_ms).min().unwrap();
+        let last = events.iter().map(|e| e.time_unix_ms).max().unwrap();
+        for since in [
+            0,
+            first,
+            first + 1,
+            first + 4_567_891,
+            now - DAY_MS,
+            last,
+            last + 1,
+        ] {
+            for provider in ["alpha", "beta", "", "missing"] {
+                let plain: u64 = events
+                    .iter()
+                    .filter(|e| e.time_unix_ms >= since && e.provider == provider)
+                    .fold(0u64, |n, e| {
+                        n.saturating_add(e.input_tokens.saturating_add(e.output_tokens))
+                    });
+                let got = history.budget_since(since, provider, false);
+                assert_eq!(got.0, plain);
+            }
+            for caller in ["ann", "bob", "", "missing"] {
+                let hits: Vec<_> = events
+                    .iter()
+                    .filter(|e| e.time_unix_ms >= since && e.caller.as_deref() == Some(caller))
+                    .collect();
+                let tokens: u64 = hits.iter().fold(0u64, |n, e| {
+                    n.saturating_add(e.input_tokens.saturating_add(e.output_tokens))
+                });
+                let (got_tokens, got_cost) = history.budget_since(since, caller, true);
+                assert_eq!(got_tokens, tokens, "caller={caller} since={since}");
+                assert_eq!(
+                    got_cost,
+                    hits.iter().map(|e| e.cost_usd).sum::<f64>(),
+                    "caller={caller}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn budget_rebuilds_after_same_length_replacement_truncation_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || UsageLedger::open(Some(dir.path().to_path_buf()));
+        let path = dir.path().join("usage.jsonl");
+        let ledger = open();
+        let ctx = test_ctx("mock", None, "claude", Some("ann"), Some("m"), None);
+        for _ in 0..WINDOW_BATCH_SIZE {
+            ledger.record_completion(&ctx, 200, false, 32, Some(10), Some(5));
+        }
+        assert!(ledger.flush().is_persisted());
+        let tokens = 15 * WINDOW_BATCH_SIZE as u64;
+        assert_eq!(ledger.caller_window_usage("ann", 0).0, tokens);
+        drop(ledger);
+
+        let data = fs::read_to_string(&path).unwrap();
+        let replacement = dir.path().join("replacement");
+        fs::write(
+            &replacement,
+            data.replace("ann", "bob").replace("mock", "peer"),
+        )
+        .unwrap();
+        fs::rename(replacement, &path).unwrap();
+        let ledger = open();
+        assert_eq!(ledger.caller_window_usage("ann", 0).0, 0);
+        assert_eq!(ledger.caller_window_usage("bob", 0).0, tokens);
+        assert_eq!(ledger.provider_window_usage("peer", 0), tokens);
+        drop(ledger);
+
+        fs::write(&path, data.lines().next().unwrap()).unwrap();
+        let ledger = open();
+        assert_eq!(ledger.provider_window_usage("mock", 0), 15);
+        assert_eq!(ledger.caller_window_usage("bob", 0).0, 0);
+        assert_eq!(ledger.caller_window_usage("ann", 0).0, 15);
+        reset_ledger_dir(dir.path()).unwrap();
+        assert_eq!(ledger.caller_window_usage("ann", 0).0, 0);
     }
 
     fn assert_json_close(a: &Value, b: &Value, path: &str) {
