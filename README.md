@@ -270,6 +270,10 @@ Before forwarding, Magpie-Rust replaces API keys, private keys, bearer tokens, e
 
 ### LAN sharing & per-caller quotas
 
+With sharing off on loopback, proxy requests need a Host of `localhost`, `127.0.0.1` or `[::1]` (optional port). CLI requests can omit Origin. The proxy accepts HTTP(S) origins on those same hosts and the exact Tauri origins `tauri://localhost`, `http://tauri.localhost` and `https://tauri.localhost`. Other origins (including `null`) and requests marked `Sec-Fetch-Site: cross-site` receive 403 before forwarding, even for plain text.
+
+For a trusted desktop client, set `MAGPIE_RUST_PROXY_ORIGINS=app://editor,app://viewer` in `magpie-rust.env` or repeat `serve --proxy-origin app://editor`. Restart the gateway. List only exact origins you control. They can spend your provider credits locally without a caller key. This setting neither enables CORS nor overrides cross-site or Host checks. Sharing or binding a non-loopback address uses the caller-key policy below instead. Use `--require-key-local` to protect local requests in that mode.
+
 ```sh
 magpie-rust share on --listen 0.0.0.0:8787
 magpie-rust key add teammate --daily-tokens 200000 --monthly-usd 20 --models group/opus-pool

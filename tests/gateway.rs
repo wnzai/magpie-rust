@@ -4000,3 +4000,121 @@ async fn large_chat_tool_event_reaches_the_client_intact() {
 
 #[path = "gateway/large_sessions.rs"]
 mod large_sessions;
+
+#[tokio::test]
+async fn local_proxy_checks_host_and_browser_headers_before_forwarding() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Json(json!({"id":"mock"})) }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let gateway = Gateway::launch(
+        &["--upstream", &upstream],
+        &["--duplicate-window-ms", "0"],
+        &[(
+            "MAGPIE_RUST_PROXY_ORIGINS",
+            "app://editor,https://trusted.example",
+        )],
+    )
+    .await;
+    let client = client();
+    let post = |gw: &Gateway| {
+        client
+            .post(gw.url("/v1/messages"))
+            .header("x-api-key", "synthetic")
+            .header("content-type", "text/plain")
+            .body(r#"{"model":"m","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#)
+    };
+    for request in [
+        post(&gateway).header("host", "evil.example"),
+        post(&gateway).header("origin", "https://evil.example"),
+        post(&gateway).header("origin", "null"),
+        post(&gateway).header("origin", "http://localhost.evil"),
+        post(&gateway)
+            .header("origin", "http://localhost")
+            .header("origin", "https://evil.example"),
+        post(&gateway).header("sec-fetch-site", "cross-site"),
+        post(&gateway)
+            .header("origin", "https://trusted.example")
+            .header("sec-fetch-site", "cross-site"),
+        client
+            .get(gateway.url("/v1/models"))
+            .header("host", "evil.example"),
+        client
+            .post(gateway.url("/v1/responses"))
+            .header("origin", "https://evil.example")
+            .json(&json!({})),
+        client
+            .post(gateway.url("/v1/chat/completions"))
+            .header("host", "[::1].example"),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "untrusted_proxy_request"
+        );
+    }
+    for path in ["/healthz", "/api/hello"] {
+        assert_eq!(
+            client
+                .get(gateway.url(path))
+                .header("host", "evil.example")
+                .header("origin", "null")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    for (host, origin) in [
+        ("localhost", None),
+        ("127.0.0.1:80", Some("http://localhost:1234")),
+        ("[::1]:1234", Some("https://[::1]")),
+        ("localhost:80", Some("tauri://localhost")),
+        ("LOCALHOST", Some("http://tauri.localhost")),
+        ("127.0.0.1", Some("https://tauri.localhost")),
+        ("localhost", Some("app://editor")),
+        ("localhost", Some("https://trusted.example")),
+    ] {
+        let mut request = post(&gateway).header("host", host);
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            200,
+            "{host} {origin:?} {:?}",
+            response.text().await
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 8);
+    for (args, status) in [
+        (&["--share"][..], 200),
+        (&["--share", "--require-key-local"][..], 401),
+    ] {
+        let shared = Gateway::start_with(&upstream, args).await;
+        assert_eq!(
+            post(&shared)
+                .header("host", "gateway.lan")
+                .header("origin", "https://example.org")
+                .header("sec-fetch-site", "cross-site")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 9);
+    server.abort();
+}

@@ -266,6 +266,10 @@ magpie-rust privacy on
 
 ### 局域网共享与每调用方限额
 
+关闭共享且只监听回环时，代理只接受 `localhost`、`127.0.0.1`、`[::1]`（可带端口）作为 Host。命令行客户端可省略 Origin。默认接受这三个主机的 HTTP(S) 来源，以及 `tauri://localhost`、`http://tauri.localhost`、`https://tauri.localhost`。其他来源（含 `null`）或标有 `Sec-Fetch-Site: cross-site` 的请求在转发前返回 403，纯文本请求也一样。
+
+如需信任其他桌面客户端，在 `magpie-rust.env` 中设置 `MAGPIE_RUST_PROXY_ORIGINS=app://editor,app://viewer` 后重启，也可多次传入 `serve --proxy-origin app://editor`。仅填写你控制的完整来源，这些来源可在本机免调用方密钥消耗模型额度。此设置不会开启 CORS，也不会跳过跨站或 Host 检查。开启共享或监听非回环地址后改用下述调用方密钥规则，建议加上 `--require-key-local` 保护本地请求。
+
 ```sh
 magpie-rust share on --listen 0.0.0.0:8787
 magpie-rust key add teammate --daily-tokens 200000 --monthly-usd 20 --models group/opus-pool
