@@ -236,7 +236,7 @@ fn read_requests(home: &Path) -> Vec<Value> {
         .collect()
 }
 
-fn parse_completed_sse(text: &str) -> Value {
+fn parse_terminal_sse(text: &str) -> Value {
     let frames: Vec<Value> = text
         .lines()
         .filter_map(|l| l.strip_prefix("data: "))
@@ -244,9 +244,21 @@ fn parse_completed_sse(text: &str) -> Value {
         .collect();
     let done: Vec<&Value> = frames
         .iter()
-        .filter(|f| f["type"] == "response.completed")
+        .filter(|f| {
+            matches!(
+                f["type"].as_str(),
+                Some("response.completed" | "response.incomplete")
+            )
+        })
         .collect();
-    assert_eq!(done.len(), 1, "expected 1 response.completed in: {text}");
+    assert_eq!(done.len(), 1, "expected 1 terminal event in: {text}");
+    assert_eq!(
+        done[0]["type"],
+        format!(
+            "response.{}",
+            done[0]["response"]["status"].as_str().unwrap()
+        )
+    );
     done[0]["response"].clone()
 }
 
@@ -266,7 +278,7 @@ async fn send_responses(
     let headers = resp.headers().clone();
     let text = resp.text().await.unwrap();
     let parsed = if status == 200 && stream {
-        parse_completed_sse(&text)
+        parse_terminal_sse(&text)
     } else {
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("status={status} body={text}: {e}"))
     };
@@ -868,8 +880,13 @@ async fn saved_plugin_chat_route_stateful_chaining_branching_and_errors() {
                     let id = format!("saved-chat-{seq}");
                     let usage = json!({"prompt_tokens": 5, "completion_tokens": 2});
                     let reply = format!("saved-reply-{seq}");
+                    let finish = match body["messages"][0]["content"].as_str() {
+                        Some("limit") => "length",
+                        Some("filter") => "content_filter",
+                        _ => "stop",
+                    };
                     if body["stream"] == true {
-                        let c1 = json!({"id": id, "model": SAVED_MODEL, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply}, "finish_reason": "stop"}], "usage": usage});
+                        let c1 = json!({"id": id, "model": SAVED_MODEL, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply}, "finish_reason": finish}], "usage": usage});
                         return (
                             [("content-type", "text/event-stream")],
                             format!("data: {c1}\n\ndata: [DONE]\n\n"),
@@ -880,7 +897,7 @@ async fn saved_plugin_chat_route_stateful_chaining_branching_and_errors() {
                         "id": id,
                         "model": SAVED_MODEL,
                         "object": "chat.completion",
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": finish}],
                         "usage": usage
                     }))
                     .into_response()
@@ -1010,6 +1027,40 @@ async fn saved_plugin_chat_route_stateful_chaining_branching_and_errors() {
             && m_c3.contains("conv-three"),
         "expected full conversation history after switching to previous_response_id: {m_c3}"
     );
+
+    for stream in [false, true] {
+        for (input, reason, expected) in [
+            ("limit", "max_output_tokens", 200),
+            ("filter", "content_filter", 400),
+        ] {
+            let (status, _, first) = send_responses(
+                &client,
+                &addr,
+                json!({"model":model,"stream":stream,"input":input}),
+            )
+            .await;
+            assert_eq!(status, 200, "{first}");
+            assert_eq!(first["status"], "incomplete");
+            assert_eq!(first["incomplete_details"]["reason"], reason);
+            let before = hits.load(Ordering::SeqCst);
+            let (status, _, second) = send_responses(
+                &client,
+                &addr,
+                json!({"model":model,"stream":stream,"previous_response_id":first["id"],"input":"continue"}),
+            )
+            .await;
+            assert_eq!(status, expected, "{second}");
+            if expected == 200 {
+                let captured = seen.lock().unwrap();
+                let messages = &captured.last().unwrap()["messages"];
+                assert_eq!(messages[0]["content"][0]["text"], input);
+                assert_eq!(messages[1]["content"], format!("saved-reply-{before}"));
+                assert_eq!(messages[2]["content"], "continue");
+            } else {
+                assert_eq!(hits.load(Ordering::SeqCst), before);
+            }
+        }
+    }
 
     gw.kill().await.unwrap();
     upstream.abort();

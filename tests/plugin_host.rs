@@ -1410,3 +1410,23 @@ fn configure_rejects_decoded_controls_and_flag_names_atomically() {
     );
     assert_eq!(fs::read(registry).unwrap(), before);
 }
+
+#[test]
+fn runtime_only_configuration_is_reported_by_configure_and_list() {
+    for flag in [
+        "--idle-timeout-secs=5",
+        "--env-allow=DEMO_VAR",
+        "--inherit-path=true",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let source = home.join("local.mjs");
+        fs::write(&source, "export default () => ({})").unwrap();
+        trust(home, &source);
+        let listed = || cli(home, &["list"], true)["plugins"][0]["configured"].clone();
+        assert_eq!(listed(), false);
+        let result = cli(home, &["configure", "--name", "local", flag], true);
+        assert_eq!(result["configured"], true, "{flag}");
+        assert_eq!(listed(), true, "{flag}");
+    }
+}

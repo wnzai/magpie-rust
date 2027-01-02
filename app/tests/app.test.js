@@ -1517,6 +1517,26 @@ describe("PR-1 v2 visual architecture, live pulse, direct/group routing, and bug
     app.stop();
   });
 
+  it.each([undefined, { count: 0, last: { reason: "timeout" } }])("hides absent or zero classifier failures (%j)", async (failures) => {
+    const mock = structuredClone(runningMock);
+    mock.status.classifier_failures = failures;
+    const { app, root } = await mount(mock, ["en"]);
+    expect(root.querySelector('[data-testid="classifier-failures"]')).toBeNull();
+    app.stop();
+  });
+
+  it("shows the classifier fallback count and escapes the latest reason and target", async () => {
+    const mock = structuredClone(runningMock);
+    const last = { reason: "http_503<img src=x>", fallback: "safe/<script>alert(1)</script>" };
+    mock.status.classifier_failures = { count: 7, last };
+    const { app, root } = await mount(mock, ["en"]);
+    const notice = root.querySelector('[data-testid="classifier-failures"]');
+    expect(notice.textContent).toContain("Intent routing fallbacks · 7");
+    expect(notice.textContent).toContain(`${last.reason} → ${last.fallback}`);
+    expect(notice.querySelector("img,script")).toBeNull();
+    app.stop();
+  });
+
   it("identifies Codex to Chat as a bridge without native cache hints", async () => {
     const mock = structuredClone(runningMock);
     mock.status.agent_routes.codex = "deepseek/deepseek-v4";

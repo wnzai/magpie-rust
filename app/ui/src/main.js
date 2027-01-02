@@ -600,6 +600,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
 
   function agentsCard(st) {
     const now = Date.now();
+    const failures = st.classifier_failures;
     const routes = st.agent_routes ?? {};
     const providers = st.providers ?? [];
     const groups = st.groups ?? [];
@@ -631,6 +632,10 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           </div>` : ""}
         </div>
       </div>
+      ${failures?.count > 0 ? `<p class="small" data-testid="classifier-failures" style="overflow-wrap:anywhere">
+        <strong>${t("classifierFailures")} · ${escape(failures.count)}</strong>
+        · ${escape(failures.last?.reason || "—")} → ${escape(failures.last?.fallback || "—")}
+      </p>` : ""}
       <div class="agents-list">${AGENTS.map(([id, name, nativeProto]) => {
         const route = routes[id] ?? "";
         const isGroup = route.startsWith("group/");

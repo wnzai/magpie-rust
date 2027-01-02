@@ -282,6 +282,11 @@ export default () => ({
     c.provider.text = {api:"https://text.invalid/v1",models:{m:{}},options:{fetch(){
       return new Response("Maintenance in progress. Cookie: sid=unsafe-value",{status:500})
     }}}
+    c.provider.cookies = {api:"https://cookies.invalid/v1",models:{m:{}},options:{
+      headers:{Cookie:"a=xyz; b=long-private-value"},fetch(){
+        return new Response("Maintenance in progress. xyz long-private-value",{status:500})
+      }
+    }}
     c.provider.large = {api:"https://large.invalid/v1",models:{m:{}},options:{fetch(){
       return new Response("x".repeat(17000),{status:400})
     }}}
@@ -359,14 +364,17 @@ export default () => ({
     assert_eq!(body["type"], "error");
     assert_eq!(body["error"]["type"], "authentication_error");
     assert_eq!(body["error"]["code"], "plugin_login_required");
-    for (provider, status) in [("text", 500), ("large", 400)] {
+    for (provider, status) in [("text", 500), ("cookies", 500), ("large", 400)] {
         let error = messages(provider).await.unwrap();
         assert_eq!(error.status(), status);
         let text = error.text().await.unwrap();
         assert!(text.len() < 4096 && !text.contains("unsafe-value"));
         let body: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(body["error"]["code"], "plugin_upstream_error");
-        if provider == "text" {
+        if provider == "cookies" {
+            assert!(!text.contains("xyz") && !text.contains("long-private-value"));
+        }
+        if provider != "large" {
             assert!(text.contains("Maintenance in progress"));
         }
     }

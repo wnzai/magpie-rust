@@ -740,7 +740,12 @@ fn safe_host_message(message: &str) -> String {
     });
     let prefix = CREDENTIAL
         .find(message)
-        .map_or(message, |m| &message[..m.start()])
+        .map_or(message, |m| {
+            message[..m.start()].trim_end_matches(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '(' | '[' | '{' | ':' | '-' | '–' | '—' | '（' | '：')
+            })
+        })
         .trim();
     if prefix.is_empty() {
         return "Plugin upstream request failed".into();
@@ -973,4 +978,22 @@ fn translate(
         }
         _ => return Ok(None),
     }))
+}
+
+#[test]
+fn plugin_host_message_trims_dangling_url_delimiters() {
+    let prefix = "Free usage limit reached. Free models work in OpenCode";
+    for separator in [" (", " [", ": - ", "（"] {
+        assert_eq!(
+            safe_host_message(&format!(
+                "{prefix}{separator}https://example.org/?key=private)"
+            )),
+            prefix
+        );
+    }
+    assert_eq!(
+        safe_host_message("http://example.org"),
+        "Plugin upstream request failed"
+    );
+    assert_eq!(safe_host_message("Retry (later)"), "Retry (later)");
 }
