@@ -2007,6 +2007,8 @@ fn reason(v: &V, tools: bool) -> Option<&'static str> {
         "stop" if !tools => Some("end_turn"),
         "length" => Some("max_tokens"),
         "tool_calls" if tools => Some("tool_use"),
+        // A provider's safety filter ended the turn: Messages calls it a refusal.
+        "content_filter" => Some("refusal"),
         _ => None,
     }
 }
@@ -2050,10 +2052,11 @@ fn answer(v: V) -> Option<V> {
             blocks.push(json!({"type":"tool_use","id":t["id"].as_str()?,"name":t["function"]["name"].as_str()?,"input":arguments(t["function"]["arguments"].as_str()?)?}));
         }
     }
-    if blocks.is_empty() {
+    let stop_reason = reason(&c["finish_reason"], tools)?;
+    if blocks.is_empty() && stop_reason != "refusal" {
         return None;
     }
-    let mut msg = json!({"id":v["id"].as_str()?,"model":v["model"].as_str()?,"role":"assistant","type":"message","stop_reason":reason(&c["finish_reason"],tools)?,"stop_sequence":null});
+    let mut msg = json!({"id":v["id"].as_str()?,"model":v["model"].as_str()?,"role":"assistant","type":"message","stop_reason":stop_reason,"stop_sequence":null});
     msg["content"] = V::Array(blocks);
     if !v["usage"].is_null() {
         msg["usage"] = usage(&v["usage"])?;
@@ -2158,19 +2161,7 @@ impl Events {
             return Some(String::new());
         }
         if data.trim() == "[DONE]" {
-            let mut out = String::new();
-            let mut d = json!({"type":"message_delta","delta":{"stop_reason":self.stop?,"stop_sequence":null}});
-            // Anthropic SDKs update the initial usage object unconditionally.
-            // A missing upstream count is zero on the wire only. Accounting
-            // consumes the original upstream stream before translation.
-            d["usage"] = self
-                .counts
-                .take()
-                .unwrap_or_else(|| json!({"output_tokens":0}));
-            emit(&mut out, d);
-            emit(&mut out, json!({"type":"message_stop"}));
-            self.done = true;
-            return Some(out);
+            return self.finish();
         }
         if self.started
             && self.stop.is_none()
@@ -2221,6 +2212,24 @@ impl Events {
         }
         let v: V = serde_json::from_str(&data).ok()?;
         self.push_value(v)
+    }
+    /// Ends the Messages stream at `[DONE]`, once the Chat stream said why
+    /// it stopped.
+    fn finish(&mut self) -> Option<String> {
+        let mut out = String::new();
+        let mut d =
+            json!({"type":"message_delta","delta":{"stop_reason":self.stop?,"stop_sequence":null}});
+        // Anthropic SDKs update the initial usage object unconditionally.
+        // A missing upstream count is zero on the wire only. Accounting
+        // consumes the original upstream stream before translation.
+        d["usage"] = self
+            .counts
+            .take()
+            .unwrap_or_else(|| json!({"output_tokens":0}));
+        emit(&mut out, d);
+        emit(&mut out, json!({"type":"message_stop"}));
+        self.done = true;
+        Some(out)
     }
     fn push_value(&mut self, v: V) -> Option<String> {
         let mut out = String::new();
@@ -2336,10 +2345,13 @@ impl Events {
         }
         if !c["finish_reason"].is_null() {
             let tools = !self.tools.is_empty();
-            if !tools && !self.text && !self.thinking {
+            let stop = reason(&c["finish_reason"], tools)?;
+            // A filtered turn may end before any content; every other stop
+            // needs something to have been said.
+            if !tools && !self.text && !self.thinking && stop != "refusal" {
                 return None;
             }
-            self.stop = Some(reason(&c["finish_reason"], tools)?);
+            self.stop = Some(stop);
             self.close_thinking(&mut out);
             self.close_text(&mut out);
             let tool_offset = self.tool_block_offset();
@@ -8426,4 +8438,105 @@ fn summary_never_echoes_provider_secrets() {
     let body = json!({"error":{"message":"access denied sk-xxx Bearer token123 secret@example.com","api_key":"sk-xxx"}});
     assert_eq!(safe_summary(body.to_string().as_bytes()), "access denied");
     assert!(safe_summary(b"sk-xxx").is_empty());
+}
+
+#[cfg(test)]
+mod chat_stream_endings {
+    use super::*;
+    use futures_util::StreamExt;
+
+    async fn run(frames: &[V], done: bool) -> (Vec<V>, bool) {
+        let mut chunks: Vec<io::Result<Chunk>> = frames
+            .iter()
+            .map(|f| Ok(Chunk::from(Bytes::from(format!("data: {f}\n\n")))))
+            .collect();
+        if done {
+            chunks.push(Ok(Chunk::from(Bytes::from_static(b"data: [DONE]\n\n"))));
+        }
+        let out = stream(futures_util::stream::iter(chunks))
+            .collect::<Vec<_>>()
+            .await;
+        let failed = out.iter().any(Result::is_err);
+        let events = out
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .flat_map(|c| {
+                String::from_utf8_lossy(&c.bytes)
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: ").map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .map(|d| serde_json::from_str::<V>(&d).unwrap())
+            .collect();
+        (events, failed)
+    }
+
+    fn frame(delta: V, finish: V) -> V {
+        json!({"id":"c1","model":"m","choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+    }
+
+    #[tokio::test]
+    async fn done_completes_the_message_once() {
+        let frames = [
+            frame(json!({"content":"hi"}), V::Null),
+            frame(json!({}), json!("stop")),
+            json!({"id":"c1","model":"m","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}),
+        ];
+        {
+            let (events, failed) = run(&frames, true).await;
+            assert!(!failed);
+            let delta = events
+                .iter()
+                .find(|e| e["type"] == "message_delta")
+                .unwrap();
+            assert_eq!(delta["delta"]["stop_reason"], "end_turn");
+            assert_eq!(delta["usage"]["output_tokens"], 1);
+            assert_eq!(events.last().unwrap()["type"], "message_stop");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e["type"] == "message_stop")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_chat_stream_is_still_an_error() {
+        let (events, failed) = run(&[frame(json!({"content":"hi"}), V::Null)], false).await;
+        assert!(failed);
+        assert!(events.iter().all(|e| e["type"] != "message_stop"));
+        assert_eq!(events.last().unwrap()["type"], "error");
+    }
+
+    #[tokio::test]
+    async fn content_filter_is_a_refusal_not_a_broken_stream() {
+        let (events, failed) = run(
+            &[
+                frame(json!({"content":"partial"}), V::Null),
+                frame(json!({}), json!("content_filter")),
+            ],
+            true,
+        )
+        .await;
+        assert!(!failed);
+        let delta = events
+            .iter()
+            .find(|e| e["type"] == "message_delta")
+            .unwrap();
+        assert_eq!(delta["delta"]["stop_reason"], "refusal");
+        let (events, failed) = run(
+            &[frame(json!({"role":"assistant"}), json!("content_filter"))],
+            true,
+        )
+        .await;
+        assert!(!failed);
+        assert_eq!(events.last().unwrap()["type"], "message_stop");
+        let whole = answer(json!({"id":"c1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"content_filter"}]})).unwrap();
+        assert_eq!(whole["stop_reason"], "refusal");
+        assert_eq!(whole["content"], json!([]));
+        // A plain stop still needs content.
+        assert!(answer(json!({"id":"c1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"stop"}]})).is_none());
+    }
 }

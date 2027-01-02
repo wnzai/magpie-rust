@@ -329,22 +329,25 @@ pub fn chat_to_responses_json(v: &V, previous_response_id: Option<&str>) -> Opti
         return None;
     }
     let finish = choice.get("finish_reason")?.as_str()?;
-    if !matches!(finish, "stop" | "length" | "tool_calls") {
-        return None;
-    }
-    let status = if finish == "length" {
-        "incomplete"
-    } else {
-        "completed"
-    };
+    let (status, incomplete) = finish_status(finish)?;
     let mut resp = json!({"id":id,"object":"response","previous_response_id":previous_response_id,"model":model,"status":status,"output":output});
-    if finish == "length" {
-        resp["incomplete_details"] = json!({"reason":"max_output_tokens"});
+    if let Some(reason) = incomplete {
+        resp["incomplete_details"] = json!({"reason":reason});
     }
     if let Some(u) = v.get("usage").filter(|x| !x.is_null()) {
         resp["usage"] = response_usage(u)?;
     }
     Some(resp.to_string().into())
+}
+
+/// The Responses status, and why it is incomplete, of a Chat finish reason.
+fn finish_status(finish: &str) -> Option<(&'static str, Option<&'static str>)> {
+    match finish {
+        "stop" | "tool_calls" => Some(("completed", None)),
+        "length" => Some(("incomplete", Some("max_output_tokens"))),
+        "content_filter" => Some(("incomplete", Some("content_filter"))),
+        _ => None,
+    }
 }
 
 fn response_usage(usage: &V) -> Option<V> {
@@ -525,15 +528,20 @@ impl ChatResponsesEvents {
         Some(())
     }
     fn finish(&mut self) -> Option<String> {
-        if self.done || (self.message.is_none() && self.tools.is_empty()) {
+        if self.done {
             return None;
         }
-        let status = match self.finish.as_deref()? {
-            "length" => "incomplete",
-            "stop" => "completed",
-            "tool_calls" if !self.tools.is_empty() => "completed",
-            _ => return None,
-        };
+        let finish = self.finish.as_deref()?;
+        if finish == "tool_calls" && self.tools.is_empty() {
+            return None;
+        }
+        let (status, incomplete) = finish_status(finish)?;
+        // A reasoning model can spend the whole output budget thinking, and
+        // a filter can stop a turn before any text: both are real replies.
+        // A turn said to be complete must have said something.
+        if self.items.is_empty() && finish != "content_filter" {
+            return None;
+        }
         let mut out = String::new();
         for i in 0..self.items.len() {
             let id = self.items[i]["id"].clone();
@@ -563,8 +571,8 @@ impl ChatResponsesEvents {
             );
         }
         let mut response = json!({"id":self.id,"object":"response","previous_response_id":self.previous_response_id,"model":self.model,"status":status,"output":self.items});
-        if status == "incomplete" {
-            response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        if let Some(reason) = incomplete {
+            response["incomplete_details"] = json!({"reason":reason});
         }
         if let Some(u) = self.usage.take() {
             response["usage"] = u;
@@ -1342,5 +1350,122 @@ mod tests {
         assert_eq!(out["usage"]["input_tokens"], 3);
         assert_eq!(out["output"][1]["type"], "function_call");
         assert_eq!(out["output"][1]["call_id"], "call");
+    }
+}
+
+#[cfg(test)]
+mod chat_stream_endings {
+    use super::*;
+    use futures_util::StreamExt;
+
+    async fn run(frames: &[V], done: bool) -> (Vec<V>, Option<V>, bool) {
+        let mut chunks: Vec<io::Result<Chunk>> = frames
+            .iter()
+            .map(|f| Ok(Chunk::from(Bytes::from(format!("data: {f}\n\n")))))
+            .collect();
+        if done {
+            chunks.push(Ok(Chunk::from(Bytes::from_static(b"data: [DONE]\n\n"))));
+        }
+        let out = chat_to_responses_stream(futures_util::stream::iter(chunks), None)
+            .collect::<Vec<_>>()
+            .await;
+        let failed = out.iter().any(Result::is_err);
+        let completed = out
+            .iter()
+            .filter_map(|r| r.as_ref().ok()?.completed_response.clone())
+            .next();
+        let events = out
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .flat_map(|c| {
+                String::from_utf8_lossy(&c.bytes)
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: ").map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .map(|d| serde_json::from_str::<V>(&d).unwrap())
+            .collect();
+        (events, completed, failed)
+    }
+
+    fn frame(delta: V, finish: V) -> V {
+        json!({"id":"c1","model":"m","choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+    }
+
+    #[tokio::test]
+    async fn done_completes_and_is_stored() {
+        let frames = [
+            frame(json!({"content":"hi"}), V::Null),
+            frame(json!({}), json!("stop")),
+            json!({"id":"c1","model":"m","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}),
+        ];
+        {
+            let (events, completed, failed) = run(&frames, true).await;
+            assert!(!failed);
+            assert_eq!(events.last().unwrap()["type"], "response.completed");
+            let completed = completed.expect("session capture gets the response");
+            assert_eq!(completed["status"], "completed");
+            assert_eq!(completed["usage"]["output_tokens"], 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_chat_stream_is_still_an_error() {
+        let (events, completed, failed) =
+            run(&[frame(json!({"content":"hi"}), V::Null)], false).await;
+        assert!(failed && completed.is_none());
+        assert_eq!(events.last().unwrap()["type"], "error");
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_and_filtered_turns_end_incomplete() {
+        let (events, completed, failed) = run(
+            &[
+                frame(json!({"reasoning_content":"thinking"}), V::Null),
+                frame(json!({}), json!("length")),
+            ],
+            true,
+        )
+        .await;
+        assert!(!failed);
+        assert_eq!(events.last().unwrap()["type"], "response.incomplete");
+        let completed = completed.unwrap();
+        assert_eq!(
+            completed["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert_eq!(completed["output"][0]["type"], "reasoning");
+
+        let (events, completed, failed) = run(
+            &[frame(json!({"role":"assistant"}), json!("content_filter"))],
+            true,
+        )
+        .await;
+        assert!(!failed);
+        assert_eq!(events.last().unwrap()["type"], "response.incomplete");
+        assert_eq!(
+            completed.unwrap()["incomplete_details"]["reason"],
+            "content_filter"
+        );
+
+        let whole = chat_to_responses_json(
+            &json!({"id":"c1","model":"m","choices":[{"index":0,"message":{"content":"part"},"finish_reason":"content_filter"}]}),
+            None,
+        )
+        .unwrap();
+        let whole: V = serde_json::from_slice(&whole).unwrap();
+        assert_eq!(whole["status"], "incomplete");
+        assert_eq!(whole["incomplete_details"]["reason"], "content_filter");
+
+        // A reasoning-only stop completes, as the Chat-to-Messages bridge does.
+        let (_, completed, failed) = run(
+            &[
+                frame(json!({"reasoning_content":"thinking"}), V::Null),
+                frame(json!({}), json!("stop")),
+            ],
+            true,
+        )
+        .await;
+        assert!(!failed && completed.is_some());
     }
 }
