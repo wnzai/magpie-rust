@@ -125,22 +125,21 @@ fn entry(
     middleware_entry: bool,
 ) -> Result<(PathBuf, EntrySource)> {
     let exports = &pkg["exports"];
+    // Match Magpie's OpenCode resolver. Normalize before checking the
+    // selected relative path and hashing it into the approval.
+    let path = |s: &str| PathBuf::from(s.trim());
     let pick = |value: &Value| {
         value
             .as_str()
             .or_else(|| value["import"].as_str())
             .or_else(|| value["default"].as_str())
-            .map(PathBuf::from)
+            .map(path)
     };
     let candidates = [
         pick(&exports["./server"]).map(|p| (p, EntrySource::ExportsServer)),
-        pkg["main"]
-            .as_str()
-            .map(|p| (PathBuf::from(p), EntrySource::Main)),
+        pkg["main"].as_str().map(|p| (path(p), EntrySource::Main)),
         pick(&exports["."]).map(|p| (p, EntrySource::ExportsDot)),
-        exports
-            .as_str()
-            .map(|p| (PathBuf::from(p), EntrySource::Exports)),
+        pick(exports).map(|p| (p, EntrySource::Exports)),
     ];
     for (candidate, source) in candidates
         .into_iter()
@@ -207,6 +206,16 @@ fn entry(
     {
         return Err(
             "the bundled page service is unsupported and no supported module entry was found",
+        );
+    }
+    if !middleware_entry
+        && pkg.get("bin").is_some_and(non_empty_field)
+        && ["main", "exports", "module"]
+            .iter()
+            .all(|key| pkg.get(key).is_none())
+    {
+        return Err(
+            "package declares a bin command without a plugin entry. If it is an MCP server, review the command and use magpie-rust mcp add",
         );
     }
     Err(INVALID)
@@ -878,6 +887,52 @@ mod tests {
             }
             fs::write(full, body).unwrap();
         }
+    }
+
+    #[test]
+    fn package_entry_normalizes_paths_before_selection_and_approval() {
+        for (manifest, source) in [
+            (
+                json!({"exports":{"./server":{"import":" ./dist/plugin.js "}},"main":"./index.js"}),
+                "exports./server",
+            ),
+            (json!({"main":" ./dist/plugin.js "}), "main"),
+            (
+                json!({"exports":{".":{"default":" ./dist/plugin.js "}}}),
+                "exports.",
+            ),
+            (json!({"exports":" ./dist/plugin.js "}), "exports"),
+            (
+                json!({"exports":{"import":"./dist/plugin.js","default":"./index.js"}}),
+                "exports",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            write_pkg(
+                tmp.path(),
+                manifest,
+                &[("dist/plugin.js", "export default {}"), ("index.js", "")],
+            );
+            let report = inspect_report(tmp.path(), false).unwrap();
+            assert_eq!(report["entry"], "./dist/plugin.js");
+            assert_eq!(report["manifest"]["executable"]["entry_source"], source);
+            let approval = inspect(tmp.path(), None).unwrap();
+            assert_eq!(report["sha256"], approval.sha256);
+            approval.check(None).unwrap();
+        }
+    }
+
+    #[test]
+    fn bin_only_package_suggests_mcp_without_selecting_the_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pkg(
+            tmp.path(),
+            json!({"bin":{"demo":"./cli.js"}}),
+            &[("cli.js", "")],
+        );
+        let error = inspect_report(tmp.path(), false).unwrap_err();
+        assert!(error.contains("mcp add") && !error.contains("cli.js"));
+        assert!(inspect(tmp.path(), None).is_err());
     }
 
     #[test]
