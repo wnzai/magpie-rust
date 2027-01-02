@@ -347,10 +347,7 @@ impl<'de> de::Deserialize<'de> for ChatFastEvent<'de> {
                 let mut out = ChatFastEvent::default();
                 while let Some(key) = map.next_key::<crate::sse::Key<'de>>()? {
                     match key.as_ref() {
-                        "error" => {
-                            let _ = map.next_value::<StrictIgnored>()?;
-                            out.has_error = true;
-                        }
+                        "error" => out.has_error |= map.next_value::<NonNullPresence>()?.0,
                         "usage" => out.has_usage |= map.next_value::<NonNullPresence>()?.0,
                         "choices" => out.choices = map.next_value::<SmallChatChoices<'de>>()?,
                         _ => {
@@ -367,6 +364,7 @@ impl<'de> de::Deserialize<'de> for ChatFastEvent<'de> {
 
 #[derive(Default)]
 struct ResponsesFastEvent<'de> {
+    has_error: bool,
     kind: Option<Cow<'de, str>>,
     output_index: Option<u64>,
     delta: Option<Cow<'de, str>>,
@@ -384,6 +382,7 @@ impl<'de> de::Deserialize<'de> for ResponsesFastEvent<'de> {
                 let mut out = ResponsesFastEvent::default();
                 while let Some(key) = map.next_key::<crate::sse::Key<'de>>()? {
                     match key.as_ref() {
+                        "error" => out.has_error |= map.next_value::<NonNullPresence>()?.0,
                         "type" => out.kind = map.next_value::<OptCowStr<'de>>()?.0,
                         "output_index" => out.output_index = map.next_value::<Option<u64>>()?,
                         "delta" => out.delta = map.next_value::<OptCowStr<'de>>()?.0,
@@ -442,6 +441,7 @@ impl<'de> de::Deserialize<'de> for AnthropicInnerDeltaFast<'de> {
 
 #[derive(Default)]
 struct AnthropicFastEvent<'de> {
+    has_error: bool,
     kind: Option<Cow<'de, str>>,
     index: Option<u64>,
     delta: Option<AnthropicInnerDeltaFast<'de>>,
@@ -459,6 +459,7 @@ impl<'de> de::Deserialize<'de> for AnthropicFastEvent<'de> {
                 let mut out = AnthropicFastEvent::default();
                 while let Some(key) = map.next_key::<crate::sse::Key<'de>>()? {
                     match key.as_ref() {
+                        "error" => out.has_error |= map.next_value::<NonNullPresence>()?.0,
                         "type" => out.kind = map.next_value::<OptCowStr<'de>>()?.0,
                         "index" => out.index = map.next_value::<Option<u64>>()?,
                         "delta" => {
@@ -2028,7 +2029,7 @@ fn extract_chat_reasoning(obj: &V) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 fn answer(v: V) -> Option<V> {
-    if v.get("error").is_some() || v["choices"].as_array()?.len() != 1 {
+    if !v["error"].is_null() || v["choices"].as_array()?.len() != 1 {
         return None;
     }
     let c = &v["choices"][0];
@@ -2233,7 +2234,7 @@ impl Events {
     }
     fn push_value(&mut self, v: V) -> Option<String> {
         let mut out = String::new();
-        if v.get("error").is_some() {
+        if !v["error"].is_null() {
             return None;
         }
         if !v["usage"].is_null() {
@@ -2938,6 +2939,7 @@ impl MessagesFromResponsesEvents {
         }
         if self.started
             && let Ok(fast) = serde_json::from_str::<ResponsesFastEvent<'_>>(&data)
+            && !fast.has_error
             && let Some(kind) = fast.kind.as_deref()
         {
             match kind {
@@ -3016,6 +3018,9 @@ impl MessagesFromResponsesEvents {
     }
 
     fn push_value(&mut self, v: V) -> Option<String> {
+        if !v["error"].is_null() {
+            return None;
+        }
         let mut out = String::new();
         let kind = v["type"].as_str()?;
         match kind {
@@ -3952,7 +3957,7 @@ fn chat_usage_json(input: u64, output: u64) -> V {
 }
 
 fn chat_answer(v: V) -> Option<V> {
-    if v.get("error").is_some()
+    if !v["error"].is_null()
         || v["type"].as_str() != Some("message")
         || v["role"].as_str() != Some("assistant")
     {
@@ -4163,6 +4168,7 @@ impl ChatEvents {
             return Some(String::new());
         }
         if let Ok(fast) = serde_json::from_str::<AnthropicFastEvent<'_>>(&data)
+            && !fast.has_error
             && let Some(kind) = fast.kind.as_deref()
         {
             match kind {
@@ -4245,6 +4251,9 @@ impl ChatEvents {
     }
 
     fn push_value(&mut self, v: V) -> Option<String> {
+        if !v["error"].is_null() {
+            return None;
+        }
         let mut out = String::new();
         let kind = v["type"].as_str()?;
         match kind {
@@ -5266,7 +5275,7 @@ fn responses_object(
 }
 
 fn responses_answer(v: V) -> Option<V> {
-    if v.get("error").is_some()
+    if !v["error"].is_null()
         || v["type"].as_str() != Some("message")
         || v["role"].as_str() != Some("assistant")
     {
@@ -5474,6 +5483,7 @@ impl ResponsesEvents {
             return Some(String::new());
         }
         if let Ok(fast) = serde_json::from_str::<AnthropicFastEvent<'_>>(&data)
+            && !fast.has_error
             && let Some(kind) = fast.kind.as_deref()
         {
             match kind {
@@ -5650,6 +5660,9 @@ impl ResponsesEvents {
     }
 
     fn push_value(&mut self, v: V) -> Option<String> {
+        if !v["error"].is_null() {
+            return None;
+        }
         let mut out = String::new();
         let kind = v["type"].as_str()?;
         match kind {
@@ -6402,6 +6415,120 @@ pub fn responses_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_json_error(modes: &[Mode], mut reply: V) {
+        for &mode in modes {
+            reply["error"] = V::Null;
+            let bytes = translate_json_value(mode, reply.clone(), None).unwrap();
+            assert!(std::str::from_utf8(&bytes).unwrap().contains("hello"));
+            reply["error"] = json!({"message":"upstream failed"});
+            assert!(translate_json_value(mode, reply.clone(), None).is_none());
+        }
+    }
+
+    #[test]
+    fn chat_json_null_error() {
+        check_json_error(
+            &[Mode::MessagesToChat, Mode::ResponsesToChat],
+            json!({"id":"c","model":"m","choices":[{"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}),
+        );
+    }
+
+    #[test]
+    fn messages_json_null_error() {
+        check_json_error(
+            &[Mode::ChatToMessages, Mode::ResponsesToMessages],
+            json!({"id":"msg","model":"m","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn"}),
+        );
+    }
+
+    #[test]
+    fn responses_json_null_error() {
+        check_json_error(
+            &[Mode::MessagesToResponses],
+            json!({"id":"r","model":"m","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}),
+        );
+    }
+
+    // Exercise both the initial envelope and the fast delta path. A real
+    // error on any frame must prevent the downstream success marker.
+    async fn check_sse_error(mode: Mode, frames: &[V], terminal: &str) {
+        for bad in std::iter::once(None).chain((0..frames.len()).map(Some)) {
+            let input = futures_util::stream::iter(frames.iter().cloned().enumerate().map(
+                |(i, mut frame)| {
+                    frame["error"] = if bad == Some(i) {
+                        json!({"message":"upstream failed"})
+                    } else {
+                        V::Null
+                    };
+                    Ok(Chunk::from(Bytes::from(format!("data: {frame}\n\n"))))
+                },
+            ));
+            let output = match mode {
+                Mode::MessagesToChat => stream(input).boxed(),
+                Mode::ResponsesToChat => {
+                    responses_chat::chat_to_responses_stream(input, None).boxed()
+                }
+                Mode::ChatToMessages => chat_stream(input, false).boxed(),
+                Mode::ResponsesToMessages => responses_stream(input).boxed(),
+                Mode::MessagesToResponses => messages_from_responses_stream(input).boxed(),
+                _ => unreachable!(),
+            }
+            .collect::<Vec<_>>()
+            .await;
+            let wire: String = output
+                .iter()
+                .flatten()
+                .map(|c| std::str::from_utf8(&c.bytes).unwrap())
+                .collect();
+            assert_eq!(
+                output.iter().all(Result::is_ok),
+                bad.is_none(),
+                "{bad:?}: {wire}"
+            );
+            assert_eq!(wire.contains(terminal), bad.is_none(), "{bad:?}: {wire}");
+            if bad.is_none() {
+                assert!(wire.contains("hello"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_sse_null_error() {
+        let frames = [
+            json!({"id":"c","model":"m","choices":[{"delta":{"role":"assistant"}}]}),
+            json!({"choices":[{"delta":{"content":"hello"}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ];
+        check_sse_error(Mode::MessagesToChat, &frames, "message_stop").await;
+        check_sse_error(Mode::ResponsesToChat, &frames, "response.completed").await;
+    }
+
+    #[tokio::test]
+    async fn messages_sse_null_error() {
+        let frames = [
+            json!({"type":"message_start","message":{"id":"msg","model":"m","type":"message","role":"assistant","content":[]}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+            json!({"type":"message_stop"}),
+        ];
+        check_sse_error(Mode::ChatToMessages, &frames, "[DONE]").await;
+        check_sse_error(Mode::ResponsesToMessages, &frames, "response.completed").await;
+    }
+
+    #[tokio::test]
+    async fn responses_sse_null_error() {
+        let frames = [
+            json!({"type":"response.created","response":{"id":"r","model":"m","error":null}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg","type":"message","role":"assistant","content":[]}}),
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"hello"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"hello"}]}}),
+            json!({"type":"response.completed","response":{"id":"r","status":"completed","error":null}}),
+        ];
+        check_sse_error(Mode::MessagesToResponses, &frames, "message_stop").await;
+    }
 
     #[test]
     fn anthropic_sdk_can_accumulate_chat_usage_even_if_provider_omits_it() {
