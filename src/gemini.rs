@@ -638,8 +638,17 @@ fn openai_finish_to_gemini(finish: Option<&str>) -> &'static str {
     }
 }
 
+// A successful-looking payload can still carry an upstream error. Only
+// missing or null error fields are compatible with a successful translation.
+fn has_upstream_error(v: &V) -> bool {
+    !v["error"].is_null()
+}
+
 /// Translates a pre-validated Anthropic Messages JSON value into Gemini GenerateContent JSON.
 pub fn from_anthropic_value(v: &V) -> Option<Bytes> {
+    if has_upstream_error(v) {
+        return None;
+    }
     let mut parts = Vec::new();
     if let Some(content) = v.get("content").and_then(V::as_array) {
         for block in content {
@@ -688,6 +697,9 @@ pub fn from_anthropic_value(v: &V) -> Option<Bytes> {
 
 /// Translates a pre-validated OpenAI Chat Completions JSON value into Gemini GenerateContent JSON.
 pub fn from_openai_chat_value(v: &V) -> Option<Bytes> {
+    if has_upstream_error(v) {
+        return None;
+    }
     let choice = v.get("choices")?.as_array()?.first()?;
     let msg = choice.get("message")?;
     let mut parts = Vec::new();
@@ -806,12 +818,13 @@ pub fn from_anthropic_stream(
             let Some(v) = chunk.parsed.take().or_else(|| sse_data_json(&chunk.bytes)) else {
                 continue;
             };
-            match v.get("type").and_then(V::as_str) {
-                Some("error") => {
-                    yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
-                    yield Err(io::Error::other("upstream_anthropic_stream_error"));
-                    return;
-                }
+            let kind = v.get("type").and_then(V::as_str);
+            if kind == Some("error") || has_upstream_error(&v) {
+                yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                yield Err(io::Error::other("upstream_anthropic_stream_error"));
+                return;
+            }
+            match kind {
                 Some("message_start") => {
                     if let Some(i) = v["message"]["usage"]["input_tokens"].as_u64() {
                         input_tokens = i;
@@ -982,7 +995,7 @@ pub fn from_openai_chat_stream(
             let Some(v) = chunk.parsed.take().or_else(|| sse_data_json(&chunk.bytes)) else {
                 continue;
             };
-            if v.get("error").is_some_and(|e| !e.is_null()) {
+            if has_upstream_error(&v) {
                 yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
                 yield Err(io::Error::other("upstream_openai_stream_error"));
                 return;
@@ -1105,6 +1118,102 @@ pub fn from_openai_chat_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn envelopes() -> impl Iterator<Item = Option<V>> {
+        std::iter::once(None).chain(
+            [
+                V::Null,
+                json!({"type":"server_error","message":"broken stream"}),
+                json!({}),
+                json!(""),
+                json!("broken"),
+                json!([]),
+                json!(0),
+                json!(false),
+            ]
+            .into_iter()
+            .map(Some),
+        )
+    }
+
+    #[test]
+    fn json_error_overrides_valid_output() {
+        for error in envelopes() {
+            let mut chat =
+                json!({"choices":[{"message":{"content":"Hello世界"},"finish_reason":"stop"}]});
+            let mut messages =
+                json!({"content":[{"type":"text","text":"Hello世界"}],"stop_reason":"end_turn"});
+            if let Some(e) = &error {
+                chat["error"] = e.clone();
+                messages["error"] = e.clone();
+            }
+            for result in [
+                from_openai_chat_value(&chat),
+                from_anthropic_value(&messages),
+            ] {
+                if matches!(error, None | Some(V::Null)) {
+                    let body: V = serde_json::from_slice(&result.unwrap()).unwrap();
+                    assert_eq!(
+                        body["candidates"][0]["content"]["parts"][0]["text"],
+                        "Hello世界"
+                    );
+                    assert_eq!(body["candidates"][0]["finishReason"], "STOP");
+                } else {
+                    assert!(result.is_none(), "{error:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_error_overrides_delta_and_later_stop() {
+        for error in envelopes() {
+            for messages in [false, true] {
+                let (mut delta, stop) = if messages {
+                    (
+                        json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello世界"}}),
+                        json!({"type":"message_stop"}),
+                    )
+                } else {
+                    (
+                        json!({"choices":[{"delta":{"content":"Hello世界"}}]}),
+                        json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                    )
+                };
+                if let Some(e) = &error {
+                    delta["error"] = e.clone();
+                }
+                for parsed in [false, true] {
+                    let events =
+                        futures_util::stream::iter([delta.clone(), stop.clone()].map(|v| {
+                            let mut chunk =
+                                usage::Chunk::from(Bytes::from(format!("data: {v}\n\n")));
+                            if parsed {
+                                chunk.bytes = Bytes::new();
+                                chunk.parsed = Some(v);
+                            }
+                            Ok(chunk)
+                        }));
+                    let output: Vec<_> = if messages {
+                        from_anthropic_stream(events).collect().await
+                    } else {
+                        from_openai_chat_stream(events).collect().await
+                    };
+                    assert_eq!(output.len(), 2, "{error:?}");
+                    let first = &output[0].as_ref().unwrap().bytes;
+                    if matches!(error, None | Some(V::Null)) {
+                        let candidate = &sse_data_json(first).unwrap()["candidates"][0];
+                        assert_eq!(candidate["content"]["parts"][0]["text"], "Hello世界");
+                        let last = sse_data_json(&output[1].as_ref().unwrap().bytes).unwrap();
+                        assert_eq!(last["candidates"][0]["finishReason"], "STOP");
+                    } else {
+                        assert_eq!(first.as_ref(), GEMINI_STREAM_ERROR_SSE);
+                        assert!(output[1].is_err());
+                    }
+                }
+            }
+        }
+    }
 
     fn converted(contents: V) -> (V, V) {
         let request = json!({"contents":contents});
