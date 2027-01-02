@@ -23,6 +23,7 @@ mod plugin;
 mod pricing;
 mod privacy;
 mod process_stats;
+mod process_tree;
 mod provider_test;
 mod registry;
 mod request_encoding;

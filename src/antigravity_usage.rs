@@ -200,7 +200,13 @@ fn parse(value: Value) -> Result<Vec<Group>, &'static str> {
 
 /// Run only after explicit `--antigravity-usage`. stderr and raw output are never exposed.
 pub fn fetch() -> Report {
-    let mut child = match Command::new("agy")
+    let mut command = Command::new("agy");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = match command
         .args(["usage", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -212,13 +218,22 @@ pub fn fetch() -> Report {
             return Report::message(Status::Unavailable, "agy is not installed or not on PATH");
         }
     };
-    let Some(mut stdout) = child.stdout.take() else {
+    let Ok(tree) = crate::process_tree::ProcessTree::for_command(&child) else {
         let _ = child.kill();
         let _ = child.wait();
+        return Report::message(Status::Error, "could not supervise agy");
+    };
+    let stop = |child: &mut std::process::Child| {
+        drop(tree);
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        stop(&mut child);
         return Report::message(Status::Error, "agy returned no usage output");
     };
     let (tx, rx) = mpsc::sync_channel(1);
-    thread::spawn(move || {
+    let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
         let result = stdout
             .by_ref()
@@ -231,13 +246,17 @@ pub fn fetch() -> Report {
     // may stay alive even after its pipe closes, so reap it immediately then.
     let remaining = TIMEOUT.saturating_sub(started.elapsed());
     let Ok((read_result, bytes)) = rx.recv_timeout(remaining) else {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop(&mut child);
+        // An unrelated process could also hold a duplicate pipe.
+        // Keep the deadline bounded even in that case.
+        if rx.recv_timeout(Duration::from_millis(250)).is_ok() {
+            let _ = reader.join();
+        }
         return Report::message(Status::Timeout, "agy usage timed out after 5 seconds");
     };
+    let _ = reader.join();
     if bytes.len() as u64 > MAX_OUTPUT_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop(&mut child);
         return Report::message(
             Status::UnsupportedSchema,
             "agy usage output exceeds the supported size",
@@ -247,14 +266,12 @@ pub fn fetch() -> Report {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 return Report::message(Status::Timeout, "agy usage timed out after 5 seconds");
             }
             Ok(None) => thread::sleep(Duration::from_millis(25)),
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 return Report::message(Status::Error, "agy usage could not be checked");
             }
         }
