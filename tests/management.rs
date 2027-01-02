@@ -1671,7 +1671,7 @@ fn registry_writes_follow_relative_links_and_reject_invalid_targets() {
     let registry = config.join("magpie-rust/magpie.json");
     let alias = home.path().join("alias");
     let target = home.path().join("中文 路径/magpie.json");
-    let add = |name: &str| {
+    let add = |name: &str, option: &str| {
         Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
             .env_clear()
             .env("HOME", home.path())
@@ -1682,20 +1682,20 @@ fn registry_writes_follow_relative_links_and_reject_invalid_targets() {
                 name,
                 "--base-url",
                 "http://127.0.0.1:9",
-                "--api-key-env",
+                option,
                 "TEST",
             ])
             .output()
             .unwrap()
     };
-    assert!(add("alpha").status.success());
+    assert!(add("alpha", "--api-key-env").status.success());
     fs::create_dir(target.parent().unwrap()).unwrap();
     fs::rename(&registry, &target).unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
     symlink("中文 路径/magpie.json", &alias).unwrap();
     symlink("../../alias", &registry).unwrap();
     let inode = fs::metadata(&target).unwrap().ino();
-    let result = add("beta");
+    let result = add("beta", "--api-key-env");
     assert!(
         result.status.success(),
         "{}",
@@ -1708,13 +1708,19 @@ fn registry_writes_follow_relative_links_and_reject_invalid_targets() {
     let reg: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(reg["providers"]["alpha"]["name"], "alpha");
     assert_eq!(reg["providers"]["beta"]["name"], "beta");
+    // Adding a stored key tightens the replacement without replacing either link.
+    assert!(add("private", "--api-key").status.success());
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
+    let bytes = fs::read(&target).unwrap();
+    let reg: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reg["providers"]["private"]["api_key"], "TEST");
     fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
-    let result = add("gamma");
+    let result = add("gamma", "--api-key-env");
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("read-only"));
     assert_eq!(fs::read(&target).unwrap(), bytes);
     fs::remove_file(&target).unwrap();
-    let result = add("delta");
+    let result = add("delta", "--api-key-env");
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("dangling symlink"));
     assert!(!target.exists());

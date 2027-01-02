@@ -294,12 +294,23 @@ pub(crate) fn prepare_write(
     data: &[u8],
     mode: Option<u32>,
 ) -> io::Result<(tempfile::NamedTempFile, PathBuf)> {
-    prepare_write_with(path, mode, |tmp| tmp.write_all(data))
+    prepare_write_with_link_policy(path, data, mode, || true)
+}
+
+/// Consult the caller only for links, before setting any staged permissions.
+pub(crate) fn prepare_write_with_link_policy(
+    path: &Path,
+    data: &[u8],
+    mode: Option<u32>,
+    preserve_link_mode: impl FnOnce() -> bool,
+) -> io::Result<(tempfile::NamedTempFile, PathBuf)> {
+    prepare_write_with(path, mode, preserve_link_mode, |tmp| tmp.write_all(data))
 }
 
 fn prepare_write_with(
     path: &Path,
     mode: Option<u32>,
+    preserve_link_mode: impl FnOnce() -> bool,
     write: impl FnOnce(&mut tempfile::NamedTempFile) -> io::Result<()>,
 ) -> io::Result<(tempfile::NamedTempFile, PathBuf)> {
     let resolved = resolve_for_write(path)?;
@@ -311,7 +322,9 @@ fn prepare_write_with(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let permissions = if resolved.is_symlink || (mode.is_none() && resolved.exists) {
+        let permissions = if (resolved.is_symlink && preserve_link_mode())
+            || (mode.is_none() && resolved.exists)
+        {
             Some(fs::metadata(&target)?.permissions())
         } else {
             mode.map(|bits| fs::Permissions::from_mode(bits & 0o777))
@@ -321,7 +334,7 @@ fn prepare_write_with(
         }
     }
     #[cfg(not(unix))]
-    let _ = mode;
+    let _ = (mode, preserve_link_mode);
     tmp.as_file().sync_all()?;
     Ok((tmp, target))
 }
@@ -341,7 +354,7 @@ pub(crate) fn write_atomic_with(
     mode: Option<u32>,
     write: impl FnOnce(&mut tempfile::NamedTempFile) -> io::Result<()>,
 ) -> io::Result<()> {
-    let (tmp, target) = prepare_write_with(path, mode, write)?;
+    let (tmp, target) = prepare_write_with(path, mode, || true, write)?;
     if new {
         return tmp
             .persist_noclobber(path)
