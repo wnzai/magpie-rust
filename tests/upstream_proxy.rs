@@ -1465,7 +1465,19 @@ async fn status_coalesces_proxy_recovery_and_preserves_cli_schema() {
             &url,
         ],
     );
-    let failed = live_health(&addr).await;
+    // Windows may retry a refused loopback connection beyond the 150 ms
+    // status deadline. Only an explicit null means the first probe is pending.
+    let failed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = live_health(&addr).await;
+            if status["upstream"].get("reachable") != Some(&Value::Null) {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("initial closed-port probe did not settle");
     assert_eq!(failed["upstream"]["reachable"], false);
     assert!(failed["upstream"]["error"].is_string());
     let proxy = TcpListener::bind(&target).await.unwrap();
