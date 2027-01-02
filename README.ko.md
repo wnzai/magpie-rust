@@ -269,7 +269,7 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 `GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md)
 
 
-- **사용 한도** — 요청별 본문 크기와 X-Magpie-Task-Id별 총 바이트 및 요청 수를 제한합니다. HTTP 400의 error.message에 조정할 옵션을 표시하고 reason, estimate, limit을 반환합니다.
+- **사용 한도** — 요청별 본문 크기와 X-Magpie-Task-Id별 총 바이트 및 요청 수를 제한합니다. HTTP 400(Messages, Chat Completions, Responses POST 본문이 너무 크면 413)의 error.message에 조정할 옵션을 표시하고 reason, estimate, limit을 반환합니다.
 - **중복 차단** — 일정 시간 안에 메서드, 경로, 쿼리, 인증 정보, 작업, 본문이 같은 요청이 한도를 넘으면 전달 전에 차단합니다(duplicate_request).
 - **JSON / SSE** — JSON과 SSE의 바이트 순서를 유지합니다. 도구 호출 증분 없이 tool_calls로 끝나거나 업스트림 연결이 끊기면 스트림을 오류로 종료합니다. 스트리밍 시작 후에는 재시도하지 않습니다.
 
@@ -456,7 +456,7 @@ cd app && npm ci && npx tauri build
 
 ## 문제 해결
 
-클라이언트가 429를 속도 제한으로 간주해 재시도하거나 사유를 숨기므로 거부 시 400을 사용합니다. `x-should-retry: false` · HTTP 400 / 502
+클라이언트가 429를 속도 제한으로 간주해 재시도하거나 사유를 숨기므로 거부 시 400을 사용합니다. `x-should-retry: false` · HTTP 400 / 413 / 502
 
 | stderr / HTTP | 원인과 조치 |
 | --- | --- |
@@ -464,7 +464,7 @@ cd app && npm ci && npx tauri build
 | `magpie-rust: 127.0.0.1:8787 is already in use, probably by another magpie-rust ...` | 포트가 사용 중입니다. 기존 프로세스를 중지하거나 포트와 클라이언트 URL을 변경하세요. `--listen 127.0.0.1:<port>` |
 | `drop the trailing /v1: clients already send /v1/... paths` | 끝의 `/v1`을 제거하세요. `--upstream` |
 | `upstream_unreachable` · stderr → `502 Magpie-Rust: could not connect to the upstream ...` | 업스트림을 시작하거나 URL을 수정하세요. 재시도 예시 `--upstream` · `--retries 2 --max-attempts 3` |
-| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | 대화를 요약하거나 한도를 늘리세요(Claude Code 첫 요청만 약 90 KB). `--max-request-bytes` ≤ 64 MiB |
+| `413 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | 다른 경로는 400을 반환합니다. 대화를 요약하거나 한도를 늘리세요(Claude Code 첫 요청만 약 90 KB). `--max-request-bytes` ≤ 64 MiB |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | 작업 한도를 소진했습니다. 새 ID를 쓰거나 한도를 늘리세요. `X-Magpie-Task-Id` · `--max-task-requests` / `--max-task-input-bytes` |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | 2초 안에 같은 본문이 4번 전송됐습니다. 재시도 루프를 점검하고 한도를 높이거나 검사를 끄세요. `--max-identical-requests` / `--duplicate-window-ms 0` |
 | `400 Magpie-Rust: X-Magpie-Task-Id must be sent once, as 1-64 characters ...` | 헤더 값과 중복 여부를 확인하세요. `X-Magpie-Task-Id` · 1–64 · `A-Za-z0-9._-` |
@@ -512,6 +512,7 @@ cargo run --release --locked --example overhead -- target/release/magpie-rust
 - 사용량 분석은 압축하지 않은 JSON의 첫 1 MiB까지만 수행합니다. SSE 이벤트는 최대 1 MiB이며 압축 시 unsupported_sse_encoding을 반환합니다.
 - HTTP → `x-magpie-estimate-bytes`, `x-magpie-limit-bytes` · `X-Magpie-Task-Id` → `x-magpie-task-requests`, `x-magpie-task-input-bytes`
 - HTTP 400 → `request_bytes_exceeded`, `task_requests_exceeded`, `task_input_bytes_exceeded`, `duplicate_request`, `duplicate_tracker_capacity`
+- HTTP 413 → Messages, Chat Completions, Responses POST의 `request_bytes_exceeded`
 - [简体中文](README.zh-CN.md)
 
 ## 테스트

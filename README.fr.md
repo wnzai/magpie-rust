@@ -269,7 +269,7 @@ Un échec de connexion, une erreur 429 ou un quota explicitement épuisé (402/4
 `GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md)
 
 
-- **Quotas** — Limite la taille du corps par requête et le cumul des octets et des requêtes par X-Magpie-Task-Id. La réponse HTTP 400 indique dans error.message l’option à modifier et fournit reason, estimate et limit.
+- **Quotas** — Limite la taille du corps par requête et le cumul des octets et des requêtes par X-Magpie-Task-Id. La réponse HTTP 400 (413 si le corps d’un POST Messages, Chat Completions ou Responses est trop volumineux) indique dans error.message l’option à modifier et fournit reason, estimate et limit.
 - **Blocage des doublons** — Au-delà du seuil dans la fenêtre prévue, les requêtes de méthode, chemin, paramètres, identifiants, tâche et corps identiques sont bloquées avant transmission (duplicate_request).
 - **JSON / SSE** — L’ordre des octets JSON et SSE est préservé. Une fin tool_calls sans fragment d’appel d’outil ou une déconnexion du serveur interrompt le flux avec une erreur. Un flux commencé n’est jamais relancé.
 
@@ -456,7 +456,7 @@ Le client et `Host` doivent être sur la boucle locale, sinon le serveur renvoie
 
 ## Dépannage
 
-Les clients interprètent 429 comme une limitation de débit et réessaient ou masquent le motif. Magpie-Rust répond donc par 400 en cas de refus. `x-should-retry: false` · HTTP 400 / 502
+Les clients interprètent 429 comme une limitation de débit et réessaient ou masquent le motif. Magpie-Rust répond donc par 400 en cas de refus. `x-should-retry: false` · HTTP 400 / 413 / 502
 
 | stderr / HTTP | Cause et solution |
 | --- | --- |
@@ -464,7 +464,7 @@ Les clients interprètent 429 comme une limitation de débit et réessaient ou m
 | `magpie-rust: 127.0.0.1:8787 is already in use, probably by another magpie-rust ...` | Port occupé. Arrêtez l’autre processus ou modifiez le port et l’URL du client. `--listen 127.0.0.1:<port>` |
 | `drop the trailing /v1: clients already send /v1/... paths` | Retirez le suffixe `/v1`. `--upstream` |
 | `upstream_unreachable` · stderr → `502 Magpie-Rust: could not connect to the upstream ...` | Démarrez le serveur ou corrigez son URL. Pour réessayer `--upstream` · `--retries 2 --max-attempts 3` |
-| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | Résumez la conversation ou augmentez la limite (premier échange Claude Code ≈ 90 KB). `--max-request-bytes` ≤ 64 MiB |
+| `413 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | Les autres routes renvoient 400. Résumez la conversation ou augmentez la limite (premier échange Claude Code ≈ 90 KB). `--max-request-bytes` ≤ 64 MiB |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | Quota épuisé. Utilisez un nouvel ID ou augmentez les limites. `X-Magpie-Task-Id` · `--max-task-requests` / `--max-task-input-bytes` |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | Quatre envois identiques en 2 s. Vérifiez la boucle de tentatives, augmentez le seuil ou désactivez la détection. `--max-identical-requests` / `--duplicate-window-ms 0` |
 | `400 Magpie-Rust: X-Magpie-Task-Id must be sent once, as 1-64 characters ...` | Corrigez la valeur et ne répétez pas l’en-tête. `X-Magpie-Task-Id` · 1–64 · `A-Za-z0-9._-` |
@@ -512,6 +512,7 @@ Un échec de connexion, une erreur 429 ou un quota explicitement épuisé (402/4
 - L’analyse de l’usage lit au plus 1 MiB de JSON non compressé. Chaque événement SSE est limité à 1 MiB. Un flux compressé entraîne unsupported_sse_encoding.
 - HTTP → `x-magpie-estimate-bytes`, `x-magpie-limit-bytes` · `X-Magpie-Task-Id` → `x-magpie-task-requests`, `x-magpie-task-input-bytes`
 - HTTP 400 → `request_bytes_exceeded`, `task_requests_exceeded`, `task_input_bytes_exceeded`, `duplicate_request`, `duplicate_tracker_capacity`
+- HTTP 413 → `request_bytes_exceeded` pour les POST Messages, Chat Completions et Responses
 - [简体中文](README.zh-CN.md)
 
 ## Tests

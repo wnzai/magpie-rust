@@ -269,7 +269,7 @@ Verbindungsfehler, 429 oder ausdrücklich erschöpftes Kontingent (402/422) kön
 `GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md)
 
 
-- **Budgets** — Begrenzt die Größe des Anfragekörpers sowie Gesamtbytes und Anfragen pro X-Magpie-Task-Id. HTTP 400 nennt in error.message die anzupassende Option und liefert reason, estimate und limit.
+- **Budgets** — Begrenzt die Größe des Anfragekörpers sowie Gesamtbytes und Anfragen pro X-Magpie-Task-Id. HTTP 400 (bei zu großem Messages-, Chat-Completions- oder Responses-POST 413) nennt in error.message die anzupassende Option und liefert reason, estimate und limit.
 - **Duplikaterkennung** — Stimmen Methode, Pfad, Abfrage, Zugangsdaten, Aufgabe und Inhalt überein, blockiert Magpie-Rust weitere Anfragen über dem Limit im Zeitfenster vor der Weiterleitung (duplicate_request).
 - **JSON / SSE** — Die Bytereihenfolge bleibt bei JSON und SSE erhalten. Ein Abschluss mit tool_calls ohne Tool-Deltas oder ein Verbindungsabbruch beendet den Stream mit einem Fehler. Laufende Streams werden nie erneut gestartet.
 
@@ -456,7 +456,7 @@ Client und `Host` müssen Loopback-Adressen verwenden, sonst folgt `403` zum Sch
 
 ## Fehlerbehebung
 
-Bei 429 vermuten Clients eine Ratenbegrenzung, wiederholen Anfragen oder verbergen den Grund. Deshalb antwortet Magpie-Rust bei Ablehnung mit 400. `x-should-retry: false` · HTTP 400 / 502
+Bei 429 vermuten Clients eine Ratenbegrenzung, wiederholen Anfragen oder verbergen den Grund. Deshalb antwortet Magpie-Rust bei Ablehnung mit 400. `x-should-retry: false` · HTTP 400 / 413 / 502
 
 | stderr / HTTP | Ursache und Lösung |
 | --- | --- |
@@ -464,7 +464,7 @@ Bei 429 vermuten Clients eine Ratenbegrenzung, wiederholen Anfragen oder verberg
 | `magpie-rust: 127.0.0.1:8787 is already in use, probably by another magpie-rust ...` | Port belegt. Beende den anderen Prozess oder ändere Port und Client-URL. `--listen 127.0.0.1:<port>` |
 | `drop the trailing /v1: clients already send /v1/... paths` | Entferne das abschließende `/v1`. `--upstream` |
 | `upstream_unreachable` · stderr → `502 Magpie-Rust: could not connect to the upstream ...` | Starte den Zielserver oder korrigiere die URL. Für weitere Versuche `--upstream` · `--retries 2 --max-attempts 3` |
-| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | Kürze den Verlauf oder erhöhe das Limit (erste Claude-Code-Anfrage ≈ 90 KB). `--max-request-bytes` ≤ 64 MiB |
+| `413 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | Andere Routen liefern 400. Kürze den Verlauf oder erhöhe das Limit (erste Claude-Code-Anfrage ≈ 90 KB). `--max-request-bytes` ≤ 64 MiB |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | Budget verbraucht. Verwende eine neue ID oder erhöhe die Limits. `X-Magpie-Task-Id` · `--max-task-requests` / `--max-task-input-bytes` |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | Vier identische Anfragen in 2 s. Prüfe die Wiederholungsschleife, erhöhe das Limit oder deaktiviere die Prüfung. `--max-identical-requests` / `--duplicate-window-ms 0` |
 | `400 Magpie-Rust: X-Magpie-Task-Id must be sent once, as 1-64 characters ...` | Prüfe Wert und Anzahl der Header. `X-Magpie-Task-Id` · 1–64 · `A-Za-z0-9._-` |
@@ -512,6 +512,7 @@ Verbindungsfehler, 429 oder ausdrücklich erschöpftes Kontingent (402/422) kön
 - Die Nutzungsanalyse liest bis zu 1 MiB unkomprimiertes JSON. SSE-Ereignisse dürfen höchstens 1 MiB groß sein. Komprimiertes SSE führt zu unsupported_sse_encoding.
 - HTTP → `x-magpie-estimate-bytes`, `x-magpie-limit-bytes` · `X-Magpie-Task-Id` → `x-magpie-task-requests`, `x-magpie-task-input-bytes`
 - HTTP 400 → `request_bytes_exceeded`, `task_requests_exceeded`, `task_input_bytes_exceeded`, `duplicate_request`, `duplicate_tracker_capacity`
+- HTTP 413 → `request_bytes_exceeded` bei Messages-, Chat-Completions- und Responses-POST
 - [简体中文](README.zh-CN.md)
 
 ## Tests

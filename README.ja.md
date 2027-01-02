@@ -269,7 +269,7 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 `GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.22 リリースノート](docs/releases/v0.14.22.md)
 
 
-- **利用上限** — 本文のバイト数をリクエストごとに、合計バイト数と回数を X-Magpie-Task-Id ごとに制限します。HTTP 400 の error.message に変更すべき引数を示し、reason、estimate、limit を返します。
+- **利用上限** — 本文のバイト数をリクエストごとに、合計バイト数と回数を X-Magpie-Task-Id ごとに制限します。HTTP 400（Messages・Chat Completions・Responses の POST 本文が大きすぎる場合は 413）の error.message に変更すべき引数を示し、reason、estimate、limit を返します。
 - **重複の防止** — メソッド、パス、クエリ、認証情報、タスク、本文が同じリクエストが一定期間内の上限を超えると、転送前に拒否します（duplicate_request）。
 - **JSON / SSE** — JSON と SSE はバイト順を維持します。ツールの差分がないまま tool_calls で終了した場合や転送先との接続が切れた場合はエラーで終了し、配信開始後は再試行しません。
 
@@ -456,7 +456,7 @@ cd app && npm ci && npx tauri build
 
 ## トラブルシューティング
 
-クライアントは 429 をレート制限と解釈して再試行したり理由を隠したりするため、拒否時は 400 を使います。 `x-should-retry: false` · HTTP 400 / 502
+クライアントは 429 をレート制限と解釈して再試行したり理由を隠したりするため、拒否時は 400 を使います。 `x-should-retry: false` · HTTP 400 / 413 / 502
 
 | stderr / HTTP | 原因と対処 |
 | --- | --- |
@@ -464,7 +464,7 @@ cd app && npm ci && npx tauri build
 | `magpie-rust: 127.0.0.1:8787 is already in use, probably by another magpie-rust ...` | ポート使用中。使用中のプロセスを停止するか、ポートとクライアント URL を変更します。 `--listen 127.0.0.1:<port>` |
 | `drop the trailing /v1: clients already send /v1/... paths` | 末尾の `/v1` を削除します。 `--upstream` |
 | `upstream_unreachable` · stderr → `502 Magpie-Rust: could not connect to the upstream ...` | 転送先を起動するか URL を修正します。接続再試行の例 `--upstream` · `--retries 2 --max-attempts 3` |
-| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | 会話を要約するか上限を上げます（Claude Code の初回だけで約 90 KB）。 `--max-request-bytes` ≤ 64 MiB |
+| `413 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | ほかのルートでは 400 です。会話を要約するか上限を上げます（Claude Code の初回だけで約 90 KB）。 `--max-request-bytes` ≤ 64 MiB |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | タスク上限に達しました。新しい ID を使うか上限を上げます。 `X-Magpie-Task-Id` · `--max-task-requests` / `--max-task-input-bytes` |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | 2 秒で同じ本文を 4 回受信。再試行ループを調べ、上限を上げるか検査を無効にします。 `--max-identical-requests` / `--duplicate-window-ms 0` |
 | `400 Magpie-Rust: X-Magpie-Task-Id must be sent once, as 1-64 characters ...` | ヘッダーの値と重複を確認します。 `X-Magpie-Task-Id` · 1–64 · `A-Za-z0-9._-` |
@@ -512,6 +512,7 @@ cargo run --release --locked --example overhead -- target/release/magpie-rust
 - 使用量の解析対象は非圧縮 JSON の先頭 1 MiB までです。SSE は各イベント最大 1 MiB で、圧縮時は unsupported_sse_encoding を返します。
 - HTTP → `x-magpie-estimate-bytes`, `x-magpie-limit-bytes` · `X-Magpie-Task-Id` → `x-magpie-task-requests`, `x-magpie-task-input-bytes`
 - HTTP 400 → `request_bytes_exceeded`, `task_requests_exceeded`, `task_input_bytes_exceeded`, `duplicate_request`, `duplicate_tracker_capacity`
+- HTTP 413 → Messages・Chat Completions・Responses の POST での `request_bytes_exceeded`
 - [简体中文](README.zh-CN.md)
 
 ## テスト

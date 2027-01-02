@@ -399,7 +399,7 @@ magpie-rust serve \
 
 
 - **Local only by default.** It binds to `127.0.0.1:8787`, runs as a single binary, and needs no GUI. It never starts a model.
-- **Budget guardrails.** It sets per-request and per-task caps on request-body bytes and request count, and over-budget requests get a `400` whose `error.message` says which flag to change, plus `reason`, `estimate`, and `limit`.
+- **Budget guardrails.** It sets per-request and per-task caps on request-body bytes and request count, and over-budget requests get a `400` (a `413` when a Messages, Chat Completions, or Responses POST body is too large) whose `error.message` says which flag to change, plus `reason`, `estimate`, and `limit`.
 - **Duplicate blocking.** Identical requests that repeat inside a time window are rejected before they reach the upstream.
 - **Stream protection.** SSE events are forwarded in their original byte order. Empty `tool_calls` completions on Chat, Responses API SSE lifecycle violations or EOF truncation before a terminal event (`response.completed`/`incomplete`/`failed`/`cancelled`), malformed bridged tool JSON, and upstream disconnects end the stream with an error and `complete: false` instead of a silent success.
 
@@ -597,7 +597,7 @@ cd app && npm ci && npx tauri build
 
 ## Troubleshooting
 
-Every message below is what Magpie-Rust prints. Rejections reach the client as HTTP `400` (or `502` for upstream failures) with `x-should-retry: false`, so Claude Code, Codex, and OpenCode show the message and stop instead of retrying.
+Every message below is what Magpie-Rust prints. Rejections reach the client as HTTP `400` (`413` for an oversized Messages, Chat Completions, or Responses body, `502` for upstream failures) with `x-should-retry: false`, so Claude Code, Codex, and OpenCode show the message and stop instead of retrying.
 
 | You see | Cause | Fix |
 | --- | --- | --- |
@@ -606,7 +606,7 @@ Every message below is what Magpie-Rust prints. Rejections reach the client as H
 | `drop the trailing /v1: clients already send /v1/... paths` | `--upstream` ended in `/v1` | Use the base URL it suggests |
 | stderr `upstream_unreachable` at start; client shows `502 Magpie-Rust: could not connect to the upstream ...` | Upstream down or wrong URL | Start the upstream or fix `--upstream`. Add `--retries 2 --max-attempts 3` to retry connection failures |
 | `503 request_decoder_busy` | At most two zstd decodes run at once. Running and waiting uploads together are limited to eight bodies and twice `--max-request-bytes` in compressed bytes. Waits expire after 500 ms. | Retry after one second. This local rejection makes no upstream attempt and consumes no tokens. |
-| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | Long conversation exceeded `--max-request-bytes` (32 MiB by default) | Raise `--max-request-bytes` (up to 64 MiB), or compact the conversation |
+| `413 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | Long conversation exceeded `--max-request-bytes` (32 MiB by default). Other routes return `400` | Raise `--max-request-bytes` (up to 64 MiB), or compact the conversation |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | Task budget used up | Start a new `X-Magpie-Task-Id`, or raise `--max-task-requests` / `--max-task-input-bytes` |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | The client sent the same body 4 times in 2 s, usually a retry loop | Investigate the loop. Raise `--max-identical-requests`, or set `--duplicate-window-ms 0` to disable |
 | `400 Magpie-Rust: X-Magpie-Task-Id must be sent once, as 1-64 characters ...` | Bad task header | Fix the header value |
@@ -673,7 +673,7 @@ The full behavior reference, privacy boundary, and limitations are in [README.zh
 ## Behavior summary
 
 - Forwarded responses carry `x-magpie-estimate-bytes` and `x-magpie-limit-bytes`, and task requests also carry `x-magpie-task-requests` and `x-magpie-task-input-bytes`.
-- Rejections use `400` with `x-should-retry: false` (Claude Code, Codex, and OpenCode treat `429` as an upstream rate limit and retry or hide the reason) and these reasons: `request_bytes_exceeded`, `task_requests_exceeded`, `task_input_bytes_exceeded`, `duplicate_request`, and `duplicate_tracker_capacity`.
+- Rejections use `400` with `x-should-retry: false` (Claude Code, Codex, and OpenCode treat `429` as an upstream rate limit and retry or hide the reason) and these reasons: `request_bytes_exceeded`, `task_requests_exceeded`, `task_input_bytes_exceeded`, `duplicate_request`, and `duplicate_tracker_capacity`. An oversized body on a Messages, Chat Completions, or Responses POST returns `413` with `request_bytes_exceeded` instead.
 - Connection retries per target are capped by the smaller of `--max-attempts` and `1 + --retries`. The last HTTP error passes through. A final connection failure returns 502.
 - The stderr JSON logs (`request`, `response_usage`) omit query strings, bodies, `Authorization`, `x-api-key`, raw task IDs, and model text.
 - All state lives in process memory, with at most 4096 tasks and 4096 active duplicate digests, and it resets on restart.
