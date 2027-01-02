@@ -50,6 +50,14 @@ impl Config {
     }
 
     pub fn targets(&self, path: Option<&str>) -> Vec<&Url> {
+        self.targets_with_primary(path, self.diagnostic_upstream())
+    }
+
+    pub(crate) fn targets_with_primary<'a>(
+        &'a self,
+        path: Option<&str>,
+        diagnostic: Option<&'a Url>,
+    ) -> Vec<&'a Url> {
         let r = &self.routes;
         let primary = match path.map(|p| p.trim_end_matches('/')) {
             Some("/v1/messages") => r.anthropic_upstream.as_ref(),
@@ -60,7 +68,7 @@ impl Config {
             _ => None,
         }
         .or(if path.is_none() {
-            self.diagnostic_upstream()
+            diagnostic
         } else {
             self.upstream.as_ref()
         });

@@ -526,7 +526,7 @@ async fn provider_update_env_never_retries_with_the_old_inline_key() {
 }
 
 #[tokio::test]
-async fn provider_update_reloads_named_routes_but_keeps_the_startup_probe() {
+async fn provider_update_reloads_registry_probe_but_keeps_explicit_upstream() {
     let home = tempfile::tempdir().unwrap();
     for (name, url, priority) in [
         ("first", "http://127.0.0.1:1", "1"),
@@ -547,6 +547,8 @@ async fn provider_update_reloads_named_routes_but_keeps_the_startup_probe() {
         );
     }
     let gateway = RunningGateway::start(home.path(), &[], &[]).await;
+    let fixed =
+        RunningGateway::start(home.path(), &["--upstream", "http://127.0.0.1:3"], &[]).await;
     let client = http_client();
     let status = || async {
         client
@@ -565,9 +567,20 @@ async fn provider_update_reloads_named_routes_but_keeps_the_startup_probe() {
         &["provider", "update", "first", "--enabled", "false"],
         &[],
     );
-    assert!(saved.contains("Restart"));
+    assert!(saved.contains("primary health probe"));
     let after = status().await;
-    assert_eq!(after["config"]["upstream"], before["config"]["upstream"]);
+    assert_eq!(after["config"]["upstream"], "http://127.0.0.1:2");
+    assert_eq!(after["upstreams"][0]["url"], after["config"]["upstream"]);
+    let pinned: Value = client
+        .get(fixed.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pinned["config"]["upstream"], "http://127.0.0.1:3");
+    assert_eq!(pinned["upstreams"][0]["url"], pinned["config"]["upstream"]);
     let providers = after["providers"].as_array().unwrap();
     assert_eq!(
         providers.iter().find(|p| p["name"] == "first").unwrap()["enabled"],

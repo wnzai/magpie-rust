@@ -708,21 +708,44 @@ impl Recent {
     }
 }
 
+// No timer owns the gateway. Startup, admitted traffic and authorized status
+// reads share one round. An idle gateway opens no sockets, even during an outage.
 #[derive(Default)]
-pub struct Health(Mutex<Option<Value>>);
+pub(crate) struct Health(Mutex<Option<Round>>);
 
-impl Health {
-    /// Probes the upstream with a TCP connect now and then every 10 s.
-    pub async fn watch(
-        self: Arc<Self>,
-        upstream: Url,
-        upstream_proxy: crate::upstream_proxy::UpstreamProxy,
-    ) {
-        let mut warned = false;
-        loop {
-            let probe = probe_with_proxy(&upstream, &upstream_proxy).await;
-            let reachable = probe["reachable"] == true;
-            if !reachable && !warned {
+struct Round {
+    registry: std::sync::Weak<crate::registry::Registry>,
+    primary: Option<String>,
+    probes: Vec<Probe>,
+}
+
+// A pending refresh still owns the last completed sample. Only a target
+// with no history is unknown when the management request deadline expires.
+struct Reading {
+    last: Option<(Instant, Value)>,
+    pending: bool,
+}
+
+struct Probe {
+    url: Url,
+    reading: tokio::sync::watch::Receiver<Reading>,
+}
+
+impl Probe {
+    fn start(
+        url: &Url,
+        last: Option<(Instant, Value)>,
+        connect: impl Future<Output = Value> + Send + 'static,
+    ) -> Self {
+        let warned = last.as_ref().is_some_and(|(_, v)| v["reachable"] == false);
+        let (tx, reading) = tokio::sync::watch::channel(Reading {
+            last,
+            pending: true,
+        });
+        let upstream = url.clone();
+        tokio::spawn(async move {
+            let probe = connect.await;
+            if probe["reachable"] == false && !warned {
                 crate::paths::write_stderr_line(json!({
                     "event": "upstream_unreachable",
                     "upstream": upstream.origin().ascii_serialization(),
@@ -733,18 +756,156 @@ impl Health {
                     ),
                 }));
             }
-            warned = !reachable;
-            *self.0.lock().expect("health poisoned") = Some(probe);
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            let _ = tx.send(Reading {
+                last: Some((Instant::now(), probe)),
+                pending: false,
+            });
+        });
+        Self {
+            url: url.clone(),
+            reading,
         }
     }
 
-    fn json(&self) -> Value {
-        self.0
-            .lock()
-            .expect("health poisoned")
-            .clone()
-            .unwrap_or(json!({"reachable": null}))
+    fn refresh<F: Future<Output = Value> + Send + 'static>(
+        &mut self,
+        now: Instant,
+        failure: bool,
+        connect: impl FnOnce(&Url) -> F,
+    ) {
+        let reading = self.reading.borrow();
+        if reading.pending {
+            return;
+        }
+        let Some((at, value)) = reading.last.as_ref() else {
+            return;
+        };
+        let ttl = if failure || value["reachable"] == false {
+            1
+        } else {
+            10
+        };
+        if now.duration_since(*at) >= Duration::from_secs(ttl) {
+            let last = reading.last.clone();
+            drop(reading);
+            *self = Self::start(&self.url, last, connect(&self.url));
+        }
+    }
+
+    async fn sample(
+        mut rx: tokio::sync::watch::Receiver<Reading>,
+        deadline: tokio::time::Instant,
+    ) -> Value {
+        let _ = tokio::time::timeout_at(deadline, rx.wait_for(|r| !r.pending)).await;
+        rx.borrow()
+            .last
+            .as_ref()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| json!({"reachable":null}))
+    }
+}
+
+fn connect_probe(
+    url: &Url,
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+) -> impl Future<Output = Value> + use<> {
+    let upstream = url.clone();
+    let proxy = proxy.clone();
+    async move { probe_with_proxy(&upstream, &proxy).await }
+}
+
+pub(crate) fn needs_recheck(
+    result: &Result<reqwest::Result<reqwest::Response>, tokio::time::error::Elapsed>,
+) -> bool {
+    match result {
+        Ok(Ok(response)) => {
+            response.status().is_server_error()
+                || response.status() == StatusCode::TOO_MANY_REQUESTS
+        }
+        _ => true,
+    }
+}
+
+impl Health {
+    pub(crate) fn demand(
+        &self,
+        state: &Gateway,
+        registry: &Arc<crate::registry::Registry>,
+        failure: bool,
+    ) {
+        // A concurrent ordinary read may have used the longer success TTL.
+        // Serialize the decision, never the network I/O, so failure demand survives.
+        let mut cache = self.0.lock().expect("health poisoned");
+        Self::refresh(&mut cache, state, registry, failure);
+    }
+
+    fn refresh<'a>(
+        cache: &'a mut Option<Round>,
+        state: &Gateway,
+        registry: &Arc<crate::registry::Registry>,
+        failure: bool,
+    ) -> &'a Round {
+        let proxy = &state.upstream_proxy;
+        let previous = cache.take_if(|round| round.registry.as_ptr() != Arc::as_ptr(registry));
+        let round = cache.get_or_insert_with(|| {
+            // Registry-only gateways may switch primary on a hot reload.
+            let config = &state.config;
+            let live = registry
+                .primary_provider()
+                .and_then(|p| crate::upstream_url(&p.base_url).ok());
+            let primary = config.upstream.as_ref().or(live.as_ref());
+            let probes = config
+                .targets_with_primary(None, primary)
+                .into_iter()
+                .map(|url| {
+                    // Never transfer a sample to a different destination.
+                    let last = previous
+                        .as_ref()
+                        .and_then(|r| r.probes.iter().find(|p| p.url == *url))
+                        .and_then(|p| p.reading.borrow().last.clone());
+                    Probe::start(url, last, connect_probe(url, proxy))
+                })
+                .collect();
+            Round {
+                registry: Arc::downgrade(registry),
+                primary: primary.map(|u| u.origin().ascii_serialization()),
+                probes,
+            }
+        });
+        let now = Instant::now();
+        for probe in &mut round.probes {
+            probe.refresh(now, failure, |url| connect_probe(url, proxy));
+        }
+        round
+    }
+
+    async fn snapshot(
+        &self,
+        state: &Gateway,
+        registry: &Arc<crate::registry::Registry>,
+    ) -> (Option<String>, Vec<Value>) {
+        let (primary, probes) = {
+            let mut cache = self.0.lock().expect("health poisoned");
+            let round = Self::refresh(&mut cache, state, registry, false);
+            (
+                round.primary.clone(),
+                round
+                    .probes
+                    .iter()
+                    .map(|p| (p.url.origin().ascii_serialization(), p.reading.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // Local process discovery uses a 500 ms HTTP deadline. A slow TCP
+        // connect continues in the background with the last sample timestamp intact.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        let mut values = Vec::new();
+        for (url, rx) in probes {
+            let mut value = Probe::sample(rx, deadline).await;
+            value["url"] = json!(url);
+            values.push(value);
+        }
+        (primary, values)
     }
 }
 
@@ -1078,16 +1239,11 @@ pub async fn handler(
     );
     let budgets = configured_budgets_json(&registry, &state.usage_ledger, now);
     let extensions = extensions_status_json(&registry);
-    let upstreams: Vec<_> = state
-        .health
-        .iter()
-        .zip(config.targets(None))
-        .map(|(h, url)| {
-            let mut value = h.json();
-            value["url"] = json!(url.origin().ascii_serialization());
-            value
-        })
-        .collect();
+    let (primary, upstreams) = state.health.snapshot(&state, &registry).await;
+    let upstream = upstreams.first().cloned().map(|mut v| {
+        v.as_object_mut().unwrap().remove("url");
+        v
+    });
     let history = state.history.lock().unwrap().clone();
     let storage = state.usage_ledger.storage_json().await;
     let body = json!({
@@ -1104,7 +1260,7 @@ pub async fn handler(
         "uptime_s": state.started.elapsed().as_secs(),
         "config": {
             "listen": state.listen.to_string(),
-            "upstream": config.diagnostic_upstream().map(|url| url.origin().ascii_serialization()),
+            "upstream": primary,
             "upstream_proxy": state.upstream_proxy.redacted_display(),
             "max_request_bytes": config.max_request_bytes,
             "max_task_requests": config.max_task_requests,
@@ -1116,7 +1272,7 @@ pub async fn handler(
             "max_attempts": config.max_attempts,
             "retries": config.retries,
         },
-        "upstream": state.health.first().map(|health| health.json()),
+        "upstream": upstream,
         "latency": latency,
         "tasks": state.tasks.snapshot(config.max_task_requests.into(), config.max_task_input_bytes, privacy),
         "recent_requests": requests,
@@ -1923,6 +2079,45 @@ pub fn run_tail(args: TailArgs) -> Result<(), String> {
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue, header};
+
+    #[tokio::test]
+    async fn slow_refresh_preserves_failure_until_recovery() {
+        let url = Url::parse("http://mock.invalid").unwrap();
+        let failure = json!({"reachable":false,"checked_unix_ms":42,"target":"mock.invalid:80","error":"timeout"});
+        let (first, cold) = tokio::sync::oneshot::channel();
+        let mut probe = Probe::start(&url, None, async move { cold.await.unwrap() });
+        let deadline = || tokio::time::Instant::now() + Duration::from_millis(150);
+        let settled = || tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            Probe::sample(probe.reading.clone(), deadline()).await,
+            json!({"reachable":null})
+        );
+        first.send(failure.clone()).unwrap();
+        assert_eq!(
+            Probe::sample(probe.reading.clone(), settled()).await,
+            failure
+        );
+        let at = probe.reading.borrow().last.as_ref().unwrap().0;
+        // Hold the replacement connection past two management deadlines.
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        probe.refresh(at + Duration::from_secs(1), false, |_| async move {
+            blocked.await.unwrap()
+        });
+        assert!(probe.reading.borrow().pending);
+        for _ in 0..2 {
+            assert_eq!(
+                Probe::sample(probe.reading.clone(), deadline()).await,
+                failure
+            );
+            assert!(probe.reading.borrow().pending);
+        }
+        let recovered = json!({"reachable":true,"checked_unix_ms":99});
+        release.send(recovered.clone()).unwrap();
+        assert_eq!(
+            Probe::sample(probe.reading.clone(), settled()).await,
+            recovered
+        );
+    }
 
     #[test]
     fn only_loopback_host_names_pass() {

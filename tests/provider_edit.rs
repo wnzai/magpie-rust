@@ -159,7 +159,7 @@ fn destination_changes_require_new_credentials_and_keep_other_fields() {
         ],
         true,
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Restart"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("primary health probe"));
     expected["providers"]["single"]["base_url"] = json!("https://new.invalid/api");
     expected["providers"]["single"]["api_key"] = json!("new-secret");
     assert_eq!(read(&path), expected);
