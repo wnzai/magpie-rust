@@ -114,12 +114,22 @@ pub fn watch(dir: &Path) -> watch::Receiver<Gate> {
 }
 
 fn blocked(mode: &str) -> Response {
-    let mut response=(StatusCode::SERVICE_UNAVAILABLE,[("x-should-retry","false")],Json(json!({
-        "type":"error","error":{"type":"api_error","message":format!("Magpie-Rust gateway is {mode}")}
-    }))).into_response();
-    response
-        .extensions_mut()
-        .insert(status::Rejected("gateway_blocked"));
+    let code = "gateway_blocked";
+    let message = if mode == "paused" {
+        "Magpie-Rust gateway is paused. Select Resume in the mobile companion before retrying."
+    } else {
+        "Magpie-Rust gateway circuit tripped or gate file is unavailable. Check magpie-rust.gate and select Resume in the mobile companion before retrying."
+    };
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [("x-should-retry", "false")],
+        Json(json!({
+            "type": "error",
+            "error": {"type": "api_error", "code": code, "message": message}
+        })),
+    )
+        .into_response();
+    response.extensions_mut().insert(status::Rejected(code));
     response
 }
 
