@@ -735,6 +735,7 @@ struct Gateway {
     client: reqwest::Client,
     upstream_proxy: upstream_proxy::UpstreamProxy,
     tasks: Arc<task::Ledger>,
+    caller_reservations: Arc<CallerReservations>,
     recent: Mutex<DuplicateTracker>,
     requests: Arc<status::Recent>,
     in_flight: Arc<status::InFlightTracker>,
@@ -1283,6 +1284,7 @@ async fn serve(
         client,
         upstream_proxy: upstream_proxy.clone(),
         tasks: Arc::default(),
+        caller_reservations: Arc::default(),
         recent: Mutex::new(DuplicateTracker::default()),
         requests: Arc::new(status::Recent::default()),
         in_flight: Arc::new(status::InFlightTracker::default()),
@@ -1377,6 +1379,7 @@ fn public_path(path: &str) -> &str {
         | "/v1/chat/completions"
         | "/v1/responses"
         | RESPONSES_COMPACT
+        | "/v1/embeddings"
         | "/v1/models" => stripped,
         p if gemini::parse_route(p).is_some() => "/v1beta/models:generateContent",
         _ => "/other",
@@ -4136,6 +4139,110 @@ fn caller_auth_error(status: StatusCode, code: &'static str, msg: String) -> Res
     response
 }
 
+#[derive(Default, Clone, Copy)]
+struct ReservedUsage {
+    tokens: u64,
+    usd: f64,
+}
+
+#[derive(Default)]
+struct CallerReservations(Mutex<HashMap<String, ReservedUsage>>);
+
+struct CallerReservation {
+    store: Arc<CallerReservations>,
+    caller: String,
+    amount: ReservedUsage,
+}
+
+impl Drop for CallerReservation {
+    fn drop(&mut self) {
+        let mut map = self.store.0.lock().expect("caller reservations poisoned");
+        let pending = map.get_mut(&self.caller).expect("live caller reservation");
+        pending.tokens -= self.amount.tokens;
+        pending.usd = (pending.usd - self.amount.usd).max(0.0);
+        if pending.tokens == 0 {
+            map.remove(&self.caller);
+        }
+    }
+}
+
+impl CallerReservations {
+    // Hold the same lock across both window reads and the optional debit.
+    // No lock is held during upstream I/O. Report drops the debit after recording usage.
+    fn check(
+        self: &Arc<Self>,
+        state: &Gateway,
+        caller: &share::CallerKey,
+        route: &str,
+        amount: Option<ReservedUsage>,
+    ) -> Result<Option<CallerReservation>, Response> {
+        let mut map = self.0.lock().expect("caller reservations poisoned");
+        let pending = map.get(&caller.name).copied().unwrap_or_default();
+        let now_ms = share::now_unix_ms();
+        if let Some(daily_limit) = caller.daily_tokens {
+            let (day_start, day_end) = share::utc_day_window(now_ms);
+            let (used_tokens, _) = state
+                .usage_ledger
+                .caller_window_usage(&caller.name, day_start);
+            let used_tokens = used_tokens.saturating_add(pending.tokens);
+            if used_tokens >= daily_limit {
+                log(
+                    route,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    0,
+                    0,
+                    Some("caller_daily_tokens_exceeded"),
+                );
+                return Err(caller_quota_exceeded(
+                    "caller_daily_tokens_exceeded",
+                    "daily_tokens",
+                    &caller.name,
+                    json!(used_tokens),
+                    json!(daily_limit),
+                    day_end,
+                    now_ms,
+                ));
+            }
+        }
+        if let Some(monthly_limit) = caller.monthly_usd {
+            let (month_start, month_end) = share::utc_month_window(now_ms);
+            let (_, used_usd) = state
+                .usage_ledger
+                .caller_window_usage(&caller.name, month_start);
+            let used_usd = used_usd + pending.usd;
+            if used_usd >= monthly_limit {
+                log(
+                    route,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    0,
+                    0,
+                    Some("caller_monthly_usd_exceeded"),
+                );
+                return Err(caller_quota_exceeded(
+                    "caller_monthly_usd_exceeded",
+                    "monthly_usd",
+                    &caller.name,
+                    json!((used_usd * 10_000.0).round() / 10_000.0),
+                    json!(monthly_limit),
+                    month_end,
+                    now_ms,
+                ));
+            }
+        }
+
+        Ok(amount.map(|amount| {
+            let pending = map.entry(caller.name.clone()).or_default();
+            pending.tokens += amount.tokens;
+            pending.usd += amount.usd;
+            CallerReservation {
+                store: Arc::clone(self),
+                caller: caller.name.clone(),
+                amount,
+            }
+        }))
+    }
+}
+
 fn caller_quota_exceeded(
     code: &'static str,
     limit_name: &'static str,
@@ -5049,7 +5156,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .is_none_or(|info| info.0.ip().is_loopback());
     let share_active = state.share_enabled(&reg_snap);
-    if !share_active
+    let require_local = state.require_key_local(&reg_snap);
+    let extracted_key = share::extract_caller_key(&parts.headers);
+    let explicit_caller_key = extracted_key
+        .as_ref()
+        .is_some_and(|(k, src)| *src == share::KeySource::XMagpieKey || k.starts_with("mgp_"));
+    let must_auth = (share_active && (!peer_is_loopback || require_local)) || explicit_caller_key;
+    if !must_auth
         && let Err(message) =
             proxy_origin::check(&parts.headers, &parts.uri, &state.config.proxy_origins)
     {
@@ -5059,12 +5172,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             message.into(),
         );
     }
-    let require_local = state.require_key_local(&reg_snap);
-    let extracted_key = share::extract_caller_key(&parts.headers);
-    let explicit_caller_key = extracted_key
-        .as_ref()
-        .is_some_and(|(k, src)| *src == share::KeySource::XMagpieKey || k.starts_with("mgp_"));
-    let must_auth = (share_active && (!peer_is_loopback || require_local)) || explicit_caller_key;
     let mut authenticated_caller: Option<share::CallerKey> = None;
     let mut strip_key_source: Option<share::KeySource> = None;
     if must_auth {
@@ -5096,55 +5203,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 "invalid caller key. Check active keys with `magpie-rust key list` or create one with `magpie-rust key add <name>`.".into(),
             );
         };
-        // Check per-caller daily token and monthly USD limits before reading body or forwarding.
-        let now_ms = share::now_unix_ms();
-        if let Some(daily_limit) = caller.daily_tokens {
-            let (day_start, day_end) = share::utc_day_window(now_ms);
-            let (used_tokens, _) = state
-                .usage_ledger
-                .caller_window_usage(&caller.name, day_start);
-            if used_tokens >= daily_limit {
-                log(
-                    route,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    0,
-                    0,
-                    Some("caller_daily_tokens_exceeded"),
-                );
-                return caller_quota_exceeded(
-                    "caller_daily_tokens_exceeded",
-                    "daily_tokens",
-                    &caller.name,
-                    json!(used_tokens),
-                    json!(daily_limit),
-                    day_end,
-                    now_ms,
-                );
-            }
-        }
-        if let Some(monthly_limit) = caller.monthly_usd {
-            let (month_start, month_end) = share::utc_month_window(now_ms);
-            let (_, used_usd) = state
-                .usage_ledger
-                .caller_window_usage(&caller.name, month_start);
-            if used_usd >= monthly_limit {
-                log(
-                    route,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    0,
-                    0,
-                    Some("caller_monthly_usd_exceeded"),
-                );
-                return caller_quota_exceeded(
-                    "caller_monthly_usd_exceeded",
-                    "monthly_usd",
-                    &caller.name,
-                    json!((used_usd * 10_000.0).round() / 10_000.0),
-                    json!(monthly_limit),
-                    month_end,
-                    now_ms,
-                );
-            }
+        // Reject exhausted callers before reading a potentially large body.
+        if (caller.daily_tokens.is_some() || caller.monthly_usd.is_some())
+            && let Err(response) = state.caller_reservations.check(&state, caller, route, None)
+        {
+            return response;
         }
         authenticated_caller = Some(caller.clone());
         strip_key_source = Some(src);
@@ -5739,6 +5802,52 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         body
     };
     let estimate = estimate.max(body.len() as u64);
+    if let Some(caller) = authenticated_caller
+        .as_ref()
+        .filter(|c| c.daily_tokens.is_some() || c.monthly_usd.is_some())
+    {
+        let input = routing_token_estimate(parsed_json_body.as_ref(), &body).max(1);
+        // Allow the last request to start, but reserve at least one short reply.
+        let output = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+            .iter()
+            .filter_map(|name| {
+                if let Some(value) = &parsed_json_body {
+                    return value.get(*name)?.as_u64();
+                }
+                let (_, range) = raw_json_index
+                    .as_ref()?
+                    .entries
+                    .iter()
+                    .find(|(k, _)| k == name)?;
+                serde_json::from_slice::<u64>(body.get(range.clone())?).ok()
+            })
+            .max()
+            .unwrap_or_default()
+            .clamp(32, u32::MAX as u64);
+        let mut amount = ReservedUsage {
+            tokens: input.saturating_add(output),
+            usd: 0.0,
+        };
+        if caller.monthly_usd.is_some() {
+            let model = raw_json_index
+                .as_ref()
+                .and_then(|idx| idx.model.as_deref())
+                .or_else(|| parsed_json_body.as_ref().and_then(|v| v["model"].as_str()))
+                .unwrap_or_default();
+            let (provider, model) = model.split_once('/').unwrap_or(("", model));
+            amount.usd = pricing::resolve_price(&reg_snap.pricing_overrides, provider, Some(model))
+                .map_or(0.001, |price| price.cost_usd(input, output))
+                .max(0.000001);
+        }
+        match state
+            .caller_reservations
+            .check(&state, caller, route, Some(amount))
+        {
+            Ok(guard) => in_flight_guard.as_mut().unwrap().reservation = guard.map(Box::new),
+            Err(response) => return response,
+        }
+    }
+
     let duplicate_key = state.duplicate_key(
         &parts.method,
         path,
@@ -6323,7 +6432,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     // the member key a streaming reply's speed is sampled under.
     let mut resume_targets: Vec<resume::Target> = Vec::new();
     let mut slow_key: Option<String> = None;
-    let mut reflected_key = None;
+    let reflected_key;
+    let mut upstream_contacted = false;
     let (
         upstream_outcome,
         active_mode,
@@ -6407,7 +6517,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 // must see the cooldown again, not `duplicate_request`.
                 state.release_duplicate(duplicate_key);
                 if let Some(t) = ticket {
-                    state.tasks.record_output(t, 0, usage::Tokens::default());
+                    state.tasks.release(t);
                 }
                 log(
                     route,
@@ -6746,6 +6856,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
             let cand_mode = prepared[idx].mode;
             let cand_path = prepared[idx].path.clone();
+            upstream_contacted |= !matches!(&result, Ok(Err(err)) if err.is_connect());
             let sent = match result {
                 Ok(result) => {
                     log_attempt(
@@ -7800,8 +7911,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         oauth_refreshed_for_idx = false;
                         continue;
                     }
-                    if err.is_connect() {
+                    if !upstream_contacted && err.is_connect() {
                         state.release_duplicate(duplicate_key);
+                        if let Some(t) = ticket {
+                            state.tasks.release(t);
+                        }
                     }
                     let reason = if proxy_unreachable.is_some() {
                         "upstream_proxy_unreachable"
@@ -7855,22 +7969,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             } => status.is_success() && !wrapped_error,
             UpstreamOutcome::Streaming(response, _) => response.status().is_success(),
         };
-        if !succeeded && chosen.credential.is_some() && chosen.oauth_cfg.is_none() {
-            reflected_key = chosen
-                .headers
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok())
-                .or_else(|| {
-                    chosen
-                        .headers
-                        .get(header::AUTHORIZATION)?
-                        .to_str()
-                        .ok()?
-                        .strip_prefix("Bearer ")
-                })
-                .filter(|key| key.len() >= 8)
-                .map(str::to_owned);
-        }
+        reflected_key = upstream_key(&chosen.headers);
         if succeeded && !chosen.model.is_empty() {
             let model_key = cooldown_keys(chosen).model;
             state.cooldowns.model_ready(
@@ -8294,6 +8393,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             if status::needs_recheck(&result) {
                 state.health.demand(&state, &reg_snap, true);
             }
+            upstream_contacted |= !matches!(&result, Ok(Err(err)) if err.is_connect());
             let sent = match result {
                 Ok(result) => {
                     log_attempt(
@@ -8873,8 +8973,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         local_attempts = 0;
                         continue;
                     }
-                    if err.is_connect() {
+                    if !upstream_contacted && err.is_connect() {
                         state.release_duplicate(duplicate_key);
+                        if let Some(t) = ticket {
+                            state.tasks.release(t);
+                        }
                     }
                     let reason = if proxy_unreachable.is_some() {
                         "upstream_proxy_unreachable"
@@ -8933,6 +9036,19 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
             }
         };
+        // A cross-protocol retry may have replaced both the target and its credential.
+        // Direct passthrough can carry no Authorization header after caller-key
+        // stripping. Protect the protocol's configured key in that case too.
+        reflected_key = match req_path.split('?').next().unwrap_or_default() {
+            "/v1/messages" => configured_key(&state.config.anthropic_api_key),
+            "/v1/chat/completions" | "/v1/responses" | "/v1/embeddings" | RESPONSES_COMPACT => {
+                configured_key(&state.config.openai_api_key)
+            }
+            _ => None,
+        }
+        .filter(|key| key.len() >= 8)
+        .map(str::to_owned)
+        .or_else(|| upstream_key(&req_headers));
         let price = pricing::resolve_price(
             &reg_snap.pricing_overrides,
             &final_target,
@@ -9054,6 +9170,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             } else {
                 end_to_end(&resp_headers)
             };
+            let mut bytes = bytes;
+            if wrapped_error || status.is_client_error() || status.is_server_error() {
+                state
+                    .cooldowns
+                    .cap_retry_headers(&mut headers, share::now_unix_ms());
+                if let Some(key) = reflected_key.as_deref() {
+                    redact_error_headers(&mut headers, key);
+                    bytes = redact_upstream_key(bytes, key);
+                }
+            }
             headers.remove(header::CONTENT_LENGTH);
             headers.insert(header::CONTENT_LENGTH, bytes.len().into());
 
@@ -9169,6 +9295,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             // sometimes omits the `Content-Type` response header.
             let is_sse = media_type == "text/event-stream"
                 || (active_is_codex_oauth && status == StatusCode::OK && media_type.is_empty());
+            if (is_sse || status.is_client_error() || status.is_server_error())
+                && let Some(key) = reflected_key.as_deref()
+            {
+                redact_error_headers(upstream.headers_mut(), key);
+            }
             if status.is_success()
                 && (requested_stream || active_streaming)
                 && !is_sse
@@ -9262,6 +9393,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     .await
                     .ok()
                     .and_then(Result::ok)
+                };
+                let error_body = match (error_body, reflected_key.as_deref()) {
+                    (Some(body), Some(key)) => Some(redact_upstream_key(body, key)),
+                    (body, _) => body,
                 };
                 let mut tokens = header_tokens.incomplete();
                 if (status.is_client_error() || status.is_server_error())
@@ -9529,8 +9664,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     headers.insert(header::RETRY_AFTER, val);
                 }
                 let inspect_json = !no_body && is_json_media_type(&media_type);
-                let redact_key = reflected_key
-                    .filter(|_| !no_body && (status.is_client_error() || status.is_server_error()));
+                let redact_key =
+                    if !no_body && (status.is_client_error() || status.is_server_error()) {
+                        reflected_key.clone()
+                    } else {
+                        None
+                    };
                 let expected_bytes = if redact_key.is_some() {
                     headers.remove(header::CONTENT_LENGTH);
                     headers.remove(header::ETAG);
@@ -9680,7 +9819,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     } else {
                         decompress::MAX_ERROR_DECOMPRESSED_BYTES
                     });
-                    let events = sse::validated(
+                    let events = sse::validated_with_key(
+                        reflected_key,
                         decoding.stream(upstream, idle_timeout, max_decoded_bytes),
                         sse_mode,
                         report_error.clone(),
@@ -9847,6 +9987,36 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         .insert("x-magpie-limit-bytes", limit.into());
     response.extensions_mut().insert(status::TraceRecorded);
     response
+}
+
+fn upstream_key(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)?
+                .to_str()
+                .ok()?
+                .strip_prefix("Bearer ")
+        })
+        .filter(|key| key.len() >= 8)
+        .map(str::to_owned)
+}
+
+fn redact_error_headers(headers: &mut HeaderMap, key: &str) {
+    headers.remove(header::ETAG);
+    for value in headers.values_mut() {
+        if value
+            .as_bytes()
+            .windows(key.len())
+            .any(|w| w == key.as_bytes())
+        {
+            let bytes = redact_upstream_key(Bytes::copy_from_slice(value.as_bytes()), key);
+            *value = HeaderValue::from_bytes(&bytes)
+                .unwrap_or_else(|_| HeaderValue::from_static("[REDACTED_UPSTREAM_KEY]"));
+        }
+    }
 }
 
 fn redact_upstream_key(bytes: Bytes, key: &str) -> Bytes {

@@ -151,6 +151,8 @@ pub struct Bucket {
     #[serde(default)]
     pub failed_usage_zero: u64,
     pub input_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub embedding_input_tokens: u64,
     pub output_tokens: u64,
     #[serde(default)]
     pub cache_read_tokens: u64,
@@ -192,10 +194,13 @@ impl Bucket {
     }
 
     pub fn cache_hit_rate_pct(&self) -> f64 {
-        if self.input_tokens == 0 {
+        let eligible = self
+            .input_tokens
+            .saturating_sub(self.embedding_input_tokens);
+        if eligible == 0 {
             return 0.0;
         }
-        let pct = (self.cache_read_tokens as f64 / self.input_tokens as f64) * 100.0;
+        let pct = (self.cache_read_tokens as f64 / eligible as f64) * 100.0;
         ((pct.clamp(0.0, 100.0)) * 10.0).round() / 10.0
     }
 
@@ -230,7 +235,12 @@ impl Bucket {
         }
         self.input_tokens = self.input_tokens.saturating_add(ev.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(ev.output_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(ev.cache_read_tokens);
+        if ev.route == "/v1/embeddings" {
+            self.embedding_input_tokens =
+                self.embedding_input_tokens.saturating_add(ev.input_tokens);
+        } else {
+            self.cache_read_tokens = self.cache_read_tokens.saturating_add(ev.cache_read_tokens);
+        }
         self.cache_write_tokens = self
             .cache_write_tokens
             .saturating_add(ev.cache_write_tokens);
@@ -271,6 +281,9 @@ impl Bucket {
             .failed_usage_zero
             .saturating_add(other.failed_usage_zero);
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.embedding_input_tokens = self
+            .embedding_input_tokens
+            .saturating_add(other.embedding_input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cache_read_tokens = self
             .cache_read_tokens
@@ -6105,6 +6118,45 @@ mod tests {
         assert!(
             csv.contains("today,model,claude-sonnet-4-6,1,1,0,0,0,0,100000,5000,80000,10000,80.0,")
         );
+    }
+
+    #[test]
+    fn embeddings_count_toward_usage_but_not_prompt_cache_rates() {
+        let ledger = UsageLedger::open(None);
+        let mut ctx = test_ctx("p", None, "cli", None, Some("m"), None);
+        ctx.route = "/v1/embeddings".into();
+        ledger.record_completion_detailed(
+            &ctx,
+            200,
+            false,
+            0,
+            Some(900),
+            Some(0),
+            Some(90),
+            None,
+            None,
+        );
+        let mut combined = ledger.snapshot().totals;
+        assert_eq!(combined.cache_hit_rate_pct(), 0.0);
+        ctx.route = "/v1/chat/completions".into();
+        ledger.record_completion_detailed(
+            &ctx,
+            200,
+            false,
+            0,
+            Some(100),
+            Some(1),
+            Some(80),
+            None,
+            None,
+        );
+        let snap = ledger.snapshot();
+        for bucket in [&snap.totals, &snap.by_provider["p"]] {
+            assert_eq!(bucket.input_tokens, 1000);
+            assert_eq!(bucket.cache_hit_rate_pct(), 80.0);
+        }
+        combined.merge_from(&snap.totals);
+        assert_eq!(combined.cache_hit_rate_pct(), 80.0);
     }
 
     #[cfg(unix)]

@@ -2574,10 +2574,12 @@ fn stage_registry(path: &Path, data: &[u8]) -> io::Result<(tempfile::NamedTempFi
     crate::paths::prepare_write_with_link_policy(path, data, Some(0o600), || {
         serde_json::from_slice::<Registry>(data).is_ok_and(|reg| {
             reg.upstream_proxy.is_none()
-                && reg
-                    .providers
-                    .values()
-                    .all(|p| p.api_key.is_none() && p.api_keys.is_empty() && p.oauth.is_none())
+                && reg.providers.values().all(|p| {
+                    p.api_key.is_none()
+                        && p.api_keys.is_empty()
+                        && p.oauth.is_none()
+                        && p.quota_groups.iter().all(|q| q.headers.is_empty())
+                })
         })
     })
 }

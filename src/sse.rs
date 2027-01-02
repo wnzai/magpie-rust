@@ -597,12 +597,29 @@ fn bare_errors(
     }
 }
 
+#[cfg(test)]
 pub fn validated(
     upstream: impl Stream<Item = Result<Bytes, io::Error>> + Send,
     mode: Mode,
     report_error: impl Fn(&'static str) + Send,
 ) -> impl Stream<Item = Result<Chunk, io::Error>> + Send {
+    validated_with_key(None, upstream, mode, report_error)
+}
+
+pub fn validated_with_key(
+    key: Option<String>,
+    upstream: impl Stream<Item = Result<Bytes, io::Error>> + Send,
+    mode: Mode,
+    report_error: impl Fn(&'static str) + Send,
+) -> impl Stream<Item = Result<Chunk, io::Error>> + Send {
     async_stream::try_stream! {
+        // Match complete events before parsing so bridges and session capture see
+        // the same sanitized bytes, even for bare errors split across reads.
+        let sanitize = |event: Bytes| match key.as_deref() {
+            Some(key) if std::str::from_utf8(&event).is_ok_and(|text| !text.contains(key)) => event,
+            Some(key) => crate::redact_upstream_key(event, key),
+            _ => event,
+        };
         let upstream = bare_errors(upstream);
         pin_mut!(upstream);
         let mut event = PartialEvent::default();
@@ -625,7 +642,7 @@ pub fn validated(
                     if pending_cr && line_is_empty {
                         let ev = event.take();
                         yield finish_event(
-                            ev,
+                            sanitize(ev),
                             mode,
                             &mut tools_seen,
                             &mut chat,
@@ -677,7 +694,7 @@ pub fn validated(
                                     report_error(reason);
                                     Err(io::Error::other(reason))?;
                                 }
-                                yield Chunk::from(tail);
+                                yield Chunk::from(sanitize(tail));
                             }
                         }
                     }
@@ -705,7 +722,7 @@ pub fn validated(
                     if line_is_empty {
                         let ev = event.take();
                         yield finish_event(
-                            ev,
+                            sanitize(ev),
                             mode,
                             &mut tools_seen,
                             &mut chat,
@@ -719,7 +736,7 @@ pub fn validated(
                     if line_is_empty {
                         let ev = event.take();
                         yield finish_event(
-                            ev,
+                            sanitize(ev),
                             mode,
                             &mut tools_seen,
                             &mut chat,
@@ -783,7 +800,7 @@ pub fn validated(
                                     event.take()
                                 };
                                 yield finish_event(
-                                    ev,
+                                    sanitize(ev),
                                     mode,
                                     &mut tools_seen,
                                     &mut chat,
@@ -820,7 +837,7 @@ pub fn validated(
                                     event.take()
                                 };
                                 yield finish_event(
-                                    ev,
+                                    sanitize(ev),
                                     mode,
                                     &mut tools_seen,
                                     &mut chat,

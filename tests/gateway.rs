@@ -4138,7 +4138,7 @@ async fn local_proxy_checks_host_and_browser_headers_before_forwarding() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 8);
     for (args, status) in [
-        (&["--share"][..], 200),
+        (&["--share"][..], 403),
         (&["--share", "--require-key-local"][..], 401),
     ] {
         let shared = Gateway::start_with(&upstream, args).await;
@@ -4154,6 +4154,6 @@ async fn local_proxy_checks_host_and_browser_headers_before_forwarding() {
             status
         );
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 9);
+    assert_eq!(hits.load(Ordering::SeqCst), 8);
     server.abort();
 }

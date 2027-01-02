@@ -47,13 +47,15 @@ pub fn check(headers: &HeaderMap, uri: &Uri, extra: &[String]) -> Result<(), &'s
     {
         return Err("Untrusted proxy Host. Connect using localhost, 127.0.0.1 or [::1].");
     }
-    for value in headers.get_all("sec-fetch-site") {
-        if value.to_str().map_or(true, |s| {
-            s.split(',')
-                .any(|site| site.trim().eq_ignore_ascii_case("cross-site"))
-        }) {
-            return Err("Cross-site proxy request blocked. Use a local client.");
-        }
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    if let Some(value) = sites.next()
+        && (sites.next().is_some()
+            || value.to_str().map_or(true, |s| {
+                s.split(',')
+                    .any(|site| site.trim().eq_ignore_ascii_case("cross-site"))
+            }))
+    {
+        return Err("Cross-site proxy request blocked. Use a local client.");
     }
     let mut origins = headers.get_all(header::ORIGIN).iter();
     if let Some(value) = origins.next()
