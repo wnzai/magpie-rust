@@ -246,7 +246,8 @@ async fn open(
     }
     let decoding =
         crate::decompress::prepare(resp.headers_mut(), false, true).map_err(|e| e.to_owned())?;
-    let events = sse::validated(
+    let events = sse::validated_with_key(
+        crate::upstream_key(&target.headers),
         decoding.stream(
             resp,
             idle_timeout,

@@ -252,6 +252,7 @@ impl Default for InFlightTracker {
 }
 
 pub struct InFlightGuard {
+    pub(super) reservation: Option<Box<crate::CallerReservation>>,
     tracker: Arc<InFlightTracker>,
     state: Arc<InFlightState>,
     id: u64,
@@ -367,6 +368,7 @@ impl InFlightTracker {
             let _ = self.live_tx.send(state.to_entry(None));
         }
         InFlightGuard {
+            reservation: None,
             tracker: Arc::clone(self),
             state,
             id,
@@ -1013,20 +1015,13 @@ fn authorize_management(
     state: &Gateway,
     registry: &crate::registry::Registry,
     peer: SocketAddr,
+    uri: &axum::http::Uri,
     headers: &HeaderMap,
     endpoint: &str,
 ) -> Result<(bool, bool), Response> {
     let share_active = state.share_enabled(registry);
     let require_local = state.require_key_local(registry);
-    if !share_active {
-        if !peer.ip().is_loopback() || !loopback_host(headers) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": {"reason": "status_local_only", "message": format!("Magpie-Rust: {endpoint} only answers requests from 127.0.0.1 or ::1 with a localhost Host header.")}})),
-            )
-                .into_response());
-        }
-    } else if !peer.ip().is_loopback() || require_local {
+    if share_active && (!peer.ip().is_loopback() || require_local) {
         let local_token_ok =
             endpoint == "/api/status" && authorized_local_control(state, peer, headers);
         let authed = local_token_ok
@@ -1040,10 +1035,10 @@ fn authorize_management(
             )
                 .into_response());
         }
-    } else if !loopback_host(headers) {
+    } else if !peer.ip().is_loopback() || crate::proxy_origin::check(headers, uri, &[]).is_err() {
         return Err((
             StatusCode::FORBIDDEN,
-            Json(json!({"error": {"reason": "status_local_only", "message": format!("Magpie-Rust: {endpoint} refused non-loopback Host header.")}})),
+            Json(json!({"error": {"reason": "status_local_only", "message": format!("Magpie-Rust: {endpoint} requires a trusted loopback request.")}})),
         )
             .into_response());
     }
@@ -1184,12 +1179,13 @@ pub struct StatusQuery {
 pub async fn handler(
     State(state): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Query(query): Query<StatusQuery>,
 ) -> Response {
     let registry = state.registry.snapshot();
     let (share_active, require_local) =
-        match authorize_management(&state, &registry, peer, &headers, "/api/status") {
+        match authorize_management(&state, &registry, peer, &uri, &headers, "/api/status") {
             Ok(flags) => flags,
             Err(resp) => return resp,
         };
@@ -1316,11 +1312,12 @@ pub struct QuotaQuery {
 pub async fn quota_handler(
     State(state): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Query(query): Query<QuotaQuery>,
 ) -> Response {
     let registry = state.registry.snapshot();
-    if let Err(resp) = authorize_management(&state, &registry, peer, &headers, "/api/quota") {
+    if let Err(resp) = authorize_management(&state, &registry, peer, &uri, &headers, "/api/quota") {
         return resp;
     }
     let window = TimeWindow::from_query(query.window.as_deref());
@@ -1429,11 +1426,13 @@ fn live_query_enabled(live: Option<&str>) -> bool {
 pub async fn recent_handler(
     State(state): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Query(query): Query<EventsQuery>,
 ) -> Response {
     let registry = state.registry.snapshot();
-    if let Err(resp) = authorize_management(&state, &registry, peer, &headers, "/api/recent") {
+    if let Err(resp) = authorize_management(&state, &registry, peer, &uri, &headers, "/api/recent")
+    {
         return resp;
     }
     let limit = query.limit.unwrap_or(20);
@@ -1458,11 +1457,13 @@ pub async fn recent_handler(
 pub async fn events_handler(
     State(state): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Query(query): Query<EventsQuery>,
 ) -> Response {
     let registry = state.registry.snapshot();
-    if let Err(resp) = authorize_management(&state, &registry, peer, &headers, "/api/events") {
+    if let Err(resp) = authorize_management(&state, &registry, peer, &uri, &headers, "/api/events")
+    {
         return resp;
     }
     let wants_sse = query.stream.unwrap_or(false)
@@ -1765,10 +1766,11 @@ pub const DASHBOARD_CSP: &str = "default-src 'none'; script-src 'unsafe-inline';
 pub async fn dashboard_handler(
     State(state): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Response {
     let registry = state.registry.snapshot();
-    if let Err(resp) = authorize_management(&state, &registry, peer, &headers, "/dashboard") {
+    if let Err(resp) = authorize_management(&state, &registry, peer, &uri, &headers, "/dashboard") {
         return resp;
     }
     (

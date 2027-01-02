@@ -1,4 +1,10 @@
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use axum::http::{HeaderMap, header};
 
@@ -53,11 +59,13 @@ pub fn scoped_id_with_display(scope: &Key, raw: &str, display: String) -> TaskId
 
 #[derive(Default)]
 pub struct Ledger {
+    next_number: AtomicUsize,
     tasks: Mutex<HashMap<Key, Totals>>,
 }
 
 #[derive(Clone, Copy)]
 pub struct Ticket {
+    debit_bytes: u64,
     key: Key,
     pub number: usize,
     pub requests: u64,
@@ -135,23 +143,37 @@ impl Ledger {
         let key = *key;
 
         let mut tasks = self.tasks.lock().expect("task ledger poisoned");
-        let count = tasks.len();
+        let debit_bytes = input_bytes;
         let (requests, input_bytes) =
             Self::check(&tasks, key, input_bytes, max_requests, max_bytes)?;
         check_duplicate()?;
         let task = tasks.entry(key).or_insert_with(|| Totals {
             id: id.clone(),
-            number: count + 1,
+            number: self.next_number.fetch_add(1, Ordering::Relaxed) + 1,
             ..Totals::default()
         });
         task.requests = requests;
         task.input_bytes = input_bytes;
         Ok(Some(Ticket {
+            debit_bytes,
             key,
             number: task.number,
             requests,
             input_bytes,
         }))
+    }
+
+    // Ticket.input_bytes is a cumulative snapshot, not this request's debit.
+    pub fn release(&self, ticket: Ticket) {
+        let mut tasks = self.tasks.lock().expect("task ledger poisoned");
+        if let Some(task) = tasks.get_mut(&ticket.key) {
+            task.requests = task.requests.saturating_sub(1);
+            task.input_bytes = task.input_bytes.saturating_sub(ticket.debit_bytes);
+            // A rejected task must not occupy a bounded tracker slot forever.
+            if task.requests == 0 {
+                tasks.remove(&ticket.key);
+            }
+        }
     }
 
     pub fn record_output(&self, ticket: Ticket, bytes: u64, tokens: Tokens) -> (u64, Tokens) {
