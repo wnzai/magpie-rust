@@ -1,15 +1,15 @@
 {
   "local_build": {
-    "version": "0.14.22",
+    "version": "0.14.23",
     "patch_build": {
       "environment": "macOS 26.5.1 (25F80), Apple M5, aarch64-apple-darwin, Rust 1.101.0",
-      "command": "cargo build --release --locked --offline",
-      "src_tree": "59233344f5abd926ec88a7c1d8676bf680858f3b",
-      "cargo_lock_blob": "f3ad6f221af0a0a6551386801a92b241acf980f4",
-      "cli_binary_bytes": 11630016,
-      "cli_sha256": "82d06f56b232e3ff49310fb983f79a2b18498f66e5a52e3f4ca967944cde424f"
+      "command": "cargo build --locked --offline --profile rel01423 --bin magpie-rust (CARGO_PROFILE_REL01423_INHERITS=release)",
+      "src_tree": "72cd8f92f8dbdcfdebb76f217d20afc6c1c8d8a7",
+      "cargo_lock_blob": "19dfd5ff5cca44a3d449f634bc22c06e84da07ff",
+      "cli_binary_bytes": 11762352,
+      "cli_sha256": "ba404fc4b30dd6811302bca12e3b9c9dc4e8fcc8c1b061b00bf6dc83ce2d86e6"
     },
-    "source": "Baseline from local v0.14.2 fat-LTO build (carried forward for patch releases v0.14.3 through v0.14.22). Git src tree 26d8283102359d1e6d920c096c5e967e67a642d0, Cargo.lock blob e5cc244869095c919afc1b92ad32e4694028f02c. The checksum below applies only to that local binary.",
+    "source": "Baseline from local v0.14.2 fat-LTO build (carried forward for patch releases v0.14.3 through v0.14.23). Git src tree 26d8283102359d1e6d920c096c5e967e67a642d0, Cargo.lock blob e5cc244869095c919afc1b92ad32e4694028f02c. The checksum below applies only to that local binary.",
     "environment": "macOS 26.5.1 (25F80), Apple M5, aarch64-apple-darwin, Rust 1.100.1",
     "cli_binary_bytes": 8154656,
     "cli_sha256": "d9de949cb3c53f381844302fc89c48a307886b4d2a9657fa811ea0cbf0e7892d",

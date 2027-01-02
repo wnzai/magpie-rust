@@ -121,7 +121,7 @@ Verbinde sechs MCP-Clients ohne Bun. Installiere Bun separat, um geprüfte Tools
 
 </details>
 
-Upgrade-, Ledger-Prüf- und Rückbauschritte: [Release Notes v0.14.22](docs/releases/v0.14.22.md).
+Upgrade-, Ledger-Prüf- und Rückbauschritte: [Release Notes v0.14.23](docs/releases/v0.14.23.md).
 
 Nach dem Upgrade melden status, doctor und up ein noch laufendes älteres Gateway. Starte es mit `magpie-rust down && magpie-rust up` neu. Führe bei Homebrew 7 vor der Installation `brew trust wnzai/tap` aus.
 
@@ -576,7 +576,7 @@ Claude Code, Codex und OpenCode deuten `429` als temporäres Upstream-Ratenlimit
 
 | Dokument | Inhalt |
 | --- | --- |
-| [Release Notes (`v0.14.22`)](docs/releases/v0.14.22.md) | Nativer MCP-Router/Hub/On-Demand/Pin/Probe, `mcp-client` + OpenWork, Desktop Extensions, optionaler Bun-Host, Ledger-Prüfungen und Upgrade/Rollback |
+| [Release Notes (`v0.14.23`)](docs/releases/v0.14.23.md) | Nativer MCP-Router/Hub/On-Demand/Pin/Probe, `mcp-client` + OpenWork, Desktop Extensions, optionaler Bun-Host, Ledger-Prüfungen und Upgrade/Rollback |
 | [Änderungsprotokoll (`CHANGELOG`)](CHANGELOG.md) | Vollständige Versionshistorie |
 | [Migrationsleitfaden](docs/migration.md) | Ausführungsmodi, Funktionsvergleich (`v0.14.11` vs `yetone/magpie v0.1.7847`), lokale Tests, Rückbau und CLI-Größenprüfung |
 | [MCP-Routing & Hub](docs/mcp.md) | Stdio-Router, Client-Richtlinien, `--probe`, `pin`, [Loopback-Hub](docs/mcp-hub.md) und [On-Demand-Discovery](docs/mcp-on-demand.md) |

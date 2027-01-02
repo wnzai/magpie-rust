@@ -5,6 +5,37 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.23] - 2027-01-02
+
+### Plugins and security
+
+- Plugin review and approval resolve trimmed entry paths and conditional root exports the same way. Changing the selected entry requires a new approval (#338).
+- On Unix, staged registry files that hold provider keys, OAuth settings, proxies or quota probe `quota_groups.headers` are set to `0600`, including symlinked targets (#340, #355).
+- Redacted errors no longer end in dangling delimiters, and short Cookie names are not treated as secrets. `plugin host configure` and `list` report runtime-only configuration as `configured` (#354).
+
+### Routing and usability
+
+- Intent classifiers use the provider's real endpoint, including base paths such as `/api` or `/v4`, and read Chat replies (#343). Failures write an `intent_classifier_failed` event, appear in `/api/status` `classifier_failures`, and show the fallback member on the web and desktop dashboards (#349, #354). Routing still falls back to declaration order.
+- Web `/dashboard` onboarding matches all 12 registry presets, including model, endpoint and key variable (#354).
+- A local `429 all_accounts_in_cooldown` no longer counts toward `--max-identical-requests` and refunds its `X-Magpie-Task-Id` request and byte debits when no upstream was contacted (#344, #355).
+- A Responses turn that stops as `incomplete` on `max_output_tokens` is saved and can be continued. Filtered turns are still rejected (#354).
+- Caller and provider budget checks read ledger window batches exactly and faster. Daily tokens and monthly spend for limited callers are reserved while requests are in flight and settled or refunded when they end. Embedding input stays in usage and billing but no longer affects prompt cache rates ([yetone/magpie#12099](https://github.com/yetone/magpie/issues/12099)) (#351, #355).
+
+### Errors and streaming
+
+- Gemini JSON and SSE bridges reject a non-null upstream `error` with HTTP 502 or a Gemini error event, while missing or `null` error fields are accepted across all bridges (#350, #352).
+- Chat `content_filter` stops become a Messages refusal or an incomplete Responses turn, and a reasoning-only `length` stop can finish (#341).
+- A Chat stream that ends cleanly after a valid final choice finishes without `[DONE]`. Provider `Retry-After` waits are capped at 600 seconds by default (`--retry-after-cap-secs`), including streams and HTTP 200 wrapped errors (#347, #355).
+- Bare SSE JSON error lines end as typed errors and count as failures. `null` Messages usage counters are normalized (#348).
+- Paused or open gates return HTTP 503 with `error.code` `gateway_blocked` and recovery steps (#353).
+
+### Gateway and clients
+
+- Keyless loopback proxy and management requests, including with `--share`, require a trusted local Host, Origin and `Sec-Fetch-Site`. This blocks cross-site and DNS-rebinding requests. Trusted desktop origins can be listed in `MAGPIE_RUST_PROXY_ORIGINS` (#345, #355).
+- The active upstream key is redacted from wrapped JSON errors, repeated response headers, reassembled SSE events and resumed streams, with or without `--privacy` (#355).
+- Client connect and disconnect preflight every binding before writing, refuse aliased destinations, check Gemini `.env` files and keep later Codex edits on disconnect (#337, #339).
+- MCP doctor explains an outdated Bun runtime and how to update it. The docs list HTTP 413 for oversized provider JSON bodies (#342, #346).
+
 ## [0.14.22] - 2027-01-02
 
 ### Fixed
