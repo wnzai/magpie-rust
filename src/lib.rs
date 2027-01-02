@@ -25,6 +25,7 @@ mod privacy;
 mod process_stats;
 mod process_tree;
 mod provider_test;
+mod proxy_origin;
 mod registry;
 mod request_encoding;
 mod resume;
@@ -307,7 +308,8 @@ struct Config {
     /// Only use after other apps have stopped renewing the same sign-in.
     #[arg(long, env = "MAGPIE_RUST_RENEW_IDLE", value_delimiter = ',')]
     renew_idle: Vec<String>,
-    /// Address to listen on. Keep it on 127.0.0.1: the gateway has no client authentication.
+    /// Loopback checks proxy Host, Origin and cross-site requests. Sharing or a non-loopback
+    /// bind uses caller keys for remote clients (also local with --require-key-local).
     #[arg(long, env = "MAGPIE_RUST_LISTEN", default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
     /// Base URL of the OpenAI- or Anthropic-compatible API, without /v1
@@ -401,6 +403,9 @@ struct Config {
     /// Enable LAN sharing authentication enforcement (also controlled by `magpie-rust share on|off`).
     #[arg(long, env = "MAGPIE_RUST_SHARE", action = clap::ArgAction::SetTrue, value_parser = parse_bool_flag)]
     share: bool,
+    /// Additional exact trusted local proxy origins. Cross-site requests stay blocked.
+    #[arg(long = "proxy-origin", env = "MAGPIE_RUST_PROXY_ORIGINS", value_delimiter = ',', value_parser = proxy_origin::parse_origin)]
+    proxy_origins: Vec<String>,
     /// Require a valid caller key even for localhost (`127.0.0.1`) requests when LAN sharing is active.
     #[arg(long, env = "MAGPIE_RUST_REQUIRE_KEY_LOCAL", action = clap::ArgAction::SetTrue, value_parser = parse_bool_flag)]
     require_key_local: bool,
@@ -4909,6 +4914,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .is_none_or(|info| info.0.ip().is_loopback());
     let share_active = state.share_enabled(&reg_snap);
+    if !share_active
+        && let Err(message) =
+            proxy_origin::check(&parts.headers, &parts.uri, &state.config.proxy_origins)
+    {
+        return caller_auth_error(
+            StatusCode::FORBIDDEN,
+            "untrusted_proxy_request",
+            message.into(),
+        );
+    }
     let require_local = state.require_key_local(&reg_snap);
     let extracted_key = share::extract_caller_key(&parts.headers);
     let explicit_caller_key = extracted_key
