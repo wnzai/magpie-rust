@@ -473,14 +473,20 @@ impl SessionStore {
         self.ttl_ms != 0 && now.saturating_sub(last) <= self.ttl_ms
     }
 
-    /// Commit only the history used by this successful response.
+    /// Commit only the history used by this resumable response.
     pub fn record_response(&self, turn: &PendingTurn, response_obj: &Value) {
-        if response_obj
-            .get("status")
-            .is_some_and(|status| status != "completed")
-        {
-            return;
-        }
+        // Legacy captures omit status. Only token-limited partial turns are resumable.
+        let partial = match response_obj.get("status") {
+            None => false,
+            Some(status) if status == "completed" => false,
+            Some(status)
+                if status == "incomplete"
+                    && response_obj["incomplete_details"]["reason"] == "max_output_tokens" =>
+            {
+                true
+            }
+            _ => return,
+        };
         let Some(resp_id) = response_obj
             .get("id")
             .and_then(Value::as_str)
@@ -506,6 +512,10 @@ impl SessionStore {
         } else {
             Vec::new()
         };
+
+        if partial && output_items.is_empty() {
+            return;
+        }
 
         let mut guard = self.inner.lock().expect("session store poisoned");
         let now = now_ms();
@@ -916,6 +926,43 @@ mod tests {
             "role": "assistant",
             "content": [{"type": "output_text", "text": text, "annotations": []}]
         })
+    }
+
+    #[test]
+    fn only_token_limited_turns_with_replayable_output_can_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let config = SessionConfig {
+            persist_path: Some(path.clone()),
+            ..Default::default()
+        };
+        let store = SessionStore::open(config.clone());
+        let output = json!([msg_out("partial")]);
+        let limit = "max_output_tokens";
+        for (status, reason, items, enabled) in [
+            ("failed", limit, &output, true),
+            ("cancelled", limit, &output, true),
+            ("incomplete", "content_filter", &output, true),
+            ("incomplete", limit, &json!([]), true),
+            ("incomplete", limit, &json!([null, {}]), true),
+            ("incomplete", limit, &output, false),
+        ] {
+            let turn =
+                capture_request_turn_from_value(&json!({"input":"seed","store":enabled})).unwrap();
+            store.record_response(&turn, &json!({
+                "id":"blocked", "status":status, "incomplete_details":{"reason":reason}, "output":items
+            }));
+            assert!(store.expand_history(Some("blocked"), None).is_err());
+            assert!(!path.exists());
+        }
+        let turn = capture_request_turn_from_value(&json!({"input":"seed"})).unwrap();
+        store.record_response(&turn, &json!({
+            "id":"limited", "status":"incomplete", "incomplete_details":{"reason":limit}, "output":output
+        }));
+        let history = SessionStore::open(config)
+            .expand_history(Some("limited"), None)
+            .unwrap();
+        assert_eq!(history[1], msg_out("partial"));
     }
 
     #[test]

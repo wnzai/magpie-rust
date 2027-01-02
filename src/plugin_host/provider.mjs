@@ -113,7 +113,11 @@ async function errorDetails(response, provider, headers, secrets) {
   if (text.includes("queue.waiting.title")) return {}
   for (const [name, value] of headers) {
     if (/auth|cookie|key|token|secret/i.test(name)) {
-      secrets.push(value, ...value.split(/[\s;=]+/).filter(v => v && !/^(bearer|basic)$/i.test(v)))
+      // Ignore short cookie names, never short values or the complete header.
+      const parts = name.toLowerCase() === "cookie"
+        ? value.replace(/(^|;)\s*[^\s;=]{1,3}\s*=/g, "$1")
+        : value
+      secrets.push(value, ...parts.split(/[\s;=]+/).filter(v => v && !/^(bearer|basic)$/i.test(v)))
     }
   }
   for (const secret of new Set(secrets)) {

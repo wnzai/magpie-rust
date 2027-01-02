@@ -312,6 +312,14 @@ struct Registration {
     skills: Option<skills::Grant>,
 }
 
+impl Registration {
+    fn configured(&self) -> bool {
+        self.tool_options.is_some()
+            || !self.provider_options.is_empty()
+            || !self.runtime.is_default()
+    }
+}
+
 fn generation() -> Result<Option<u64>> {
     getrandom::u64().map(Some).map_err(|_| BAD_STATE)
 }
@@ -534,7 +542,7 @@ fn edit_registry(path: &Path, command: Command, enable_on_trust: bool) -> Result
             if changed {
                 row.generation = generation()?;
             }
-            json!({"action":"configured","name":plugin.name,"configured":row.tool_options.is_some() || !row.provider_options.is_empty(),"restart_required":changed && row.enabled})
+            json!({"action":"configured","name":plugin.name,"configured":row.configured(),"restart_required":changed && row.enabled})
         }
         Command::Skills(cmd) => skills::edit(path, &mut entries, cmd)?,
         Command::Enable(plugin) => {
@@ -712,7 +720,7 @@ pub(super) async fn run(command: Command) -> Result<Value> {
                 let skills = row.skills.as_ref().map(|grant| {
                     json!({"permission": grant.permission, "sha256": grant.sha256, "count": grant.count})
                 });
-                rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous,"skills":skills,"configured":row.tool_options.is_some() || !row.provider_options.is_empty()}));
+                rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous,"skills":skills,"configured":row.configured()}));
             }
             Ok(json!({"plugins":rows}))
         }

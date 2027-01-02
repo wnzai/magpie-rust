@@ -58,8 +58,8 @@ main{max-width:78rem;margin:0 auto;padding:1rem 1.4rem 2.4rem;display:grid;grid-
 .onboard-card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:1.6rem 1.7rem;display:grid;gap:1.1rem}
 .onboard-card h1{margin:0;font-size:1.35rem;font-weight:700;letter-spacing:-.025em}
 .onboard-card p{margin:0;color:var(--text-2);font-size:.88rem;max-width:46rem}
-.preset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(8.5rem,1fr));gap:.5rem}
-.preset-chip{min-height:44px;display:flex;align-items:center;gap:.45rem;padding:.55rem .75rem;border-radius:var(--radius-sm);border:1px solid var(--control-line);background:var(--bg);color:var(--text);font:580 .8rem var(--font);cursor:pointer;text-align:left;transition:border-color .14s,background .14s}
+.preset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,9rem),1fr));gap:.5rem}
+.preset-chip{min-width:0;overflow-wrap:anywhere;min-height:44px;display:flex;align-items:center;gap:.45rem;padding:.55rem .75rem;border-radius:var(--radius-sm);border:1px solid var(--control-line);background:var(--bg);color:var(--text);font:580 .8rem var(--font);cursor:pointer;text-align:left;transition:border-color .14s,background .14s}
 .preset-chip:hover,.preset-chip.on{border-color:var(--text);background:var(--surface)}
 .preset-badge{width:22px;height:22px;border-radius:6px;background:var(--surface);border:1px solid var(--line);display:inline-flex;align-items:center;justify-content:center;font:700 .7rem var(--mono);flex:none}
 .onboard-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.65rem}
@@ -416,6 +416,7 @@ footer{max-width:78rem;margin:0 auto;padding:.4rem 1.4rem 2rem;display:flex;flex
       </h2>
       <div class="prov-list" id="providers"></div>
       <div class="list-more hidden" id="prov-more-wrap"><button type="button" class="btn" id="prov-more-btn"></button></div>
+      <div class="small" id="classifier-failures" style="overflow-wrap:anywhere" hidden></div>
       <div class="group-list" id="groups"></div>
       <ul class="failover-list" id="failovers"></ul>
     </section>
@@ -466,20 +467,24 @@ footer{max-width:78rem;margin:0 auto;padding:.4rem 1.4rem 2rem;display:flex;flex
 <footer id="mem-footer" data-testid="mem-footer"></footer>
 <script>
 let win="today",errOnly=false,traceFilter="all",extClient="all",usageDim="provider",traces=[],quota={},statusData={},cooldowns=[],connected=false;
-let provSearch="",provExpanded=false,traceSearch="",traceExpanded=false,expandedTraceSeq=null,selectedPreset="anthropic",presetCmdOpen=false;
+let provSearch="",provExpanded=false,traceSearch="",traceExpanded=false,expandedTraceSeq=null,selectedPreset="anthropic",onboardAction=null;
 const liveMap=new Map();
 const $=id=>document.getElementById(id);
 const MCP_CLIENTS=[["all","All"],["claude","Claude"],["codex","Codex"],["opencode","OpenCode"],["gemini","Gemini"],["cursor","Cursor"],["openwork","OpenWork"]];
 const AGENTS=[["claude","Claude Code","anthropic"],["codex","Codex","openai-responses"],["opencode","OpenCode","openai"],["gemini","Gemini CLI","gemini"]];
 const PRESETS=[
-  ["anthropic","Anthropic","A","magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY"],
-  ["openai","OpenAI","O","magpie-rust provider add openai --api-key-env OPENAI_API_KEY"],
-  ["gemini","Gemini","G","magpie-rust provider add gemini --api-key-env GEMINI_API_KEY"],
-  ["openrouter","OpenRouter","R","magpie-rust provider add openrouter --api-key-env OPENROUTER_API_KEY"],
-  ["deepseek","DeepSeek","D","magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY"],
-  ["kimi","Kimi","K","magpie-rust provider add kimi --api-key-env MOONSHOT_API_KEY"],
-  ["glm","GLM","Z","magpie-rust provider add glm --api-key-env ZHIPU_API_KEY"],
-  ["ollama","Ollama","L","magpie-rust provider add ollama"]
+  ["anthropic","Anthropic","A","https://api.anthropic.com","claude-sonnet-4-6","ANTHROPIC_API_KEY"],
+  ["openai","OpenAI","O","https://api.openai.com","gpt-5.5","OPENAI_API_KEY"],
+  ["deepseek","DeepSeek","D","https://api.deepseek.com","deepseek-chat","DEEPSEEK_API_KEY"],
+  ["gemini","Gemini","G","https://generativelanguage.googleapis.com/v1beta/openai","gemini-2.5-pro","GEMINI_API_KEY"],
+  ["openrouter","OpenRouter","R","https://openrouter.ai/api","anthropic/claude-sonnet-4-6","OPENROUTER_API_KEY"],
+  ["kimi","Kimi","K","https://api.moonshot.cn","kimi-k2.5","MOONSHOT_API_KEY"],
+  ["glm","GLM","Z","https://open.bigmodel.cn/api/paas/v4","glm-5","ZHIPU_API_KEY"],
+  ["minimax","MiniMax","M","https://api.minimaxi.com","MiniMax-M1","MINIMAX_API_KEY"],
+  ["qwen","Qwen","Q","https://dashscope.aliyuncs.com/compatible-mode","qwen-plus","DASHSCOPE_API_KEY"],
+  ["siliconflow","SiliconFlow","S","https://api.siliconflow.cn","deepseek-ai/DeepSeek-V3","SILICONFLOW_API_KEY"],
+  ["volcengine","Volcengine","V","https://ark.cn-beijing.volces.com/api/v3","doubao-1-5-pro-32k","ARK_API_KEY"],
+  ["ollama","Ollama","L","http://127.0.0.1:11434","qwen3-coder",""]
 ];
 // Language indices: 0=en, 1=zh-CN, 2=zh-TW, 3=ja
 const labels={
@@ -576,6 +581,7 @@ const labels={
   stream:["Recent requests","最近请求","最近請求","最近のリクエスト"],
   filterAll:["All","全部","全部","すべて"],
   filterErrors:["Errors","错误","錯誤","エラー"],
+  classifierFailures:["Intent routing fallbacks", "意图分流降级次数", "意圖分流降級次數", "意図分類のフォールバック回数"],
   filterFailover:["Failovers","故障转移","容錯移轉","フェイルオーバー"],
   filterBlocked:["Blocked","拦截","攔截","保護"],
   local:["Time","时间","時間","時刻"],
@@ -1116,7 +1122,9 @@ function renderStepAndOnboarding(st){
   $("safety-card").classList.toggle("hidden",isZeroProviders&&!st.gate);
   $("trace-card").classList.toggle("hidden",isZeroProviders&&!traces.length);
   if(isZeroProviders){
-    const chosen=PRESETS.find(p=>p[0]===selectedPreset)||PRESETS[0];
+    const [id,name,,url,model,env]=PRESETS.find(p=>p[0]===selectedPreset)||PRESETS[0];
+    const importing=onboardAction==="import";
+    const command=importing?"magpie-rust import-magpie --dry-run":`magpie-rust provider add ${id}`+(env?` --api-key-env ${env}`:"");
     emptyEl.innerHTML=`
       <div><h1>${esc(t("onboardTitle"))}</h1><p>${esc(t("onboardIntro"))}</p></div>
       <div class="preset-grid">${PRESETS.map(([id,name,abbr])=>`<button type="button" class="preset-chip ${selectedPreset===id?"on":""}" data-preset="${id}"><span class="preset-badge">${esc(abbr)}</span><span>${esc(name)}</span></button>`).join("")}</div>
@@ -1124,8 +1132,9 @@ function renderStepAndOnboarding(st){
         <button type="button" class="btn primary" id="onboard-add-btn">${esc(t("addProviderBtn"))}</button>
         <button type="button" class="btn" id="onboard-import-btn">${esc(t("importMagpieBtn"))}</button>
       </div>
-      <div class="onboard-cmd" id="onboard-cmd" ${presetCmdOpen?"":"hidden"}>
-        <div class="cmd-row"><span class="cmd-label">${esc(chosen[1])}</span><code class="cmd" id="onboard-cmd-code">${esc(chosen[3])}</code><button type="button" class="btn" data-copy="onboard-cmd-code">${esc(t("copy"))}</button></div>
+      <div class="onboard-cmd" id="onboard-cmd" ${onboardAction?"":"hidden"}>
+        <div class="small mono" style="overflow-wrap:anywhere" ${importing?"hidden":""}>${esc(model)} · ${esc(url)}</div>
+        <div class="cmd-row"><span class="cmd-label">${importing?"Magpie":esc(name)}</span><code class="cmd" id="onboard-cmd-code">${esc(command)}</code><button type="button" class="btn" data-copy="onboard-cmd-code">${esc(t("copy"))}</button></div>
       </div>`;
   }
 }
@@ -1312,6 +1321,11 @@ function renderFlight(snapshot){
     }
   }
 }
+function renderClassifierFailures(el,failures){
+  el.hidden=!(failures?.count>0);
+  const last=failures?.last;
+  el.textContent=el.hidden?"":`${t("classifierFailures")} · ${failures.count} · ${last?.reason||"—"} → ${last?.fallback||"—"}`;
+}
 function renderStatusPanels(){
   const st=obj(statusData);
   const probe=obj(st.upstream),line=$("probe-state");
@@ -1338,7 +1352,9 @@ function renderStatusPanels(){
   }
   renderExtensions(st.extensions);
   const providers=arr(st.providers),groups=arr(st.groups),failovers=arr(st.failovers);
-  const hasPool=providers.length||groups.length||failovers.length;
+  const notice=$("classifier-failures");
+  renderClassifierFailures(notice,st.classifier_failures);
+  const hasPool=providers.length||groups.length||failovers.length||!notice.hidden;
   $("pool-card").classList.toggle("hidden",!hasPool);
   if(hasPool){
     const now=Date.now();
@@ -1535,13 +1551,11 @@ $("usage-dim-seg").addEventListener("click",e=>{
 });
 $("empty-onboarding").addEventListener("click",e=>{
   const chip=e.target.closest("button[data-preset]");
-  if(chip){selectedPreset=chip.dataset.preset;presetCmdOpen=true;renderStepAndOnboarding(statusData);return;}
-  if(e.target.closest("#onboard-add-btn")){presetCmdOpen=!presetCmdOpen;renderStepAndOnboarding(statusData);return;}
+  if(chip){selectedPreset=chip.dataset.preset;onboardAction="add";renderStepAndOnboarding(statusData);return;}
+  if(e.target.closest("#onboard-add-btn")){onboardAction=onboardAction==="add"?null:"add";renderStepAndOnboarding(statusData);return;}
   if(e.target.closest("#onboard-import-btn")){
-    presetCmdOpen=true;
+    onboardAction="import";
     renderStepAndOnboarding(statusData);
-    const code=$("onboard-cmd-code");
-    if(code)code.textContent="magpie-rust import-magpie --dry-run";
   }
 });
 $("prov-search").addEventListener("input",e=>{provSearch=e.target.value;renderStatusPanels();});
@@ -1608,6 +1622,62 @@ connectSse();
 #[cfg(test)]
 mod tests {
     use super::DASHBOARD_HTML;
+
+    #[test]
+    fn onboarding_matches_registry_presets() {
+        let rows = DASHBOARD_HTML
+            .split_once("const PRESETS=")
+            .unwrap()
+            .1
+            .split_once(';')
+            .unwrap()
+            .0;
+        let rows: Vec<[String; 6]> = serde_json::from_str(rows).unwrap();
+        assert_eq!(rows.len(), 12);
+        assert_eq!(rows.len(), crate::registry::PRESETS.len());
+        for ([id, _, _, url, model, env], spec) in rows.iter().zip(crate::registry::PRESETS) {
+            assert_eq!(id, spec.name);
+            assert_eq!(url, spec.base_url);
+            assert_eq!(model, spec.default_model);
+            assert_eq!(env, spec.default_env.unwrap_or_default());
+        }
+    }
+
+    #[test]
+    fn classifier_failure_notice_is_conditional_and_text_only() {
+        let renderer = DASHBOARD_HTML
+            .split_once("function renderClassifierFailures")
+            .unwrap()
+            .1
+            .split_once("function renderStatusPanels")
+            .unwrap()
+            .0;
+        assert!(renderer.contains("el.textContent="));
+        assert!(!renderer.contains("innerHTML"));
+        let script = format!("function renderClassifierFailures{renderer}")
+            + r#"
+            const assert = require('node:assert/strict');
+            const t = key => key;
+            const el = {};
+            const last = {reason:'http_503<img>',fallback:'relay/<script>'};
+            renderClassifierFailures(el,{count:3,last});
+            assert.equal(el.hidden,false);
+            assert.equal(el.textContent,'classifierFailures · 3 · http_503<img> → relay/<script>');
+            for (const value of [{count:0,last},undefined]) {
+                renderClassifierFailures(el,value);
+                assert.equal(el.hidden,true);
+                assert.equal(el.textContent,'');
+            }
+        "#;
+        match std::process::Command::new("node")
+            .args(["-e", &script])
+            .status()
+        {
+            Ok(status) => assert!(status.success()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => panic!("{e}"),
+        }
+    }
 
     #[test]
     fn dashboard_tokens_stay_in_sync_with_desktop_tokens_css() {
