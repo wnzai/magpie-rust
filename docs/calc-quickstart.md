@@ -12,19 +12,27 @@ Try the community Calc 0.1.0 plugin locally. Steps 1–4 need no model, API key,
 
 ### 1 · 准备 / Prepare
 
-在 macOS 或 Linux 的同一个终端依次执行。需要 Magpie-Rust v0.14.0 或更新版本、[Bun](https://bun.sh) 和 curl。以下命令在全新的临时目录里创建独立配置和项目。仅下载固定版本，不运行安装脚本。
+在 macOS 或 Linux 的同一个终端依次执行。需要 Magpie-Rust v0.14.0 或更新版本、[Bun](https://bun.sh) ≥ 1.5.0 和 curl。以下命令在全新的临时目录里创建独立配置和项目。仅下载固定版本，不运行安装脚本。
 
-Use one macOS or Linux shell with Magpie-Rust v0.14.0 or later, [Bun](https://bun.sh) and curl. This creates a fresh workspace and separate configuration. It downloads a pinned archive without running an installer.
+Use one macOS or Linux shell with Magpie-Rust v0.14.0 or later, [Bun](https://bun.sh) ≥ 1.5.0 and curl. This creates a fresh workspace and separate configuration. It downloads a pinned archive without running an installer.
 
 ```sh
 magpie-rust --version
-bun --version
 MP="$(command -v magpie-rust)"
 DEMO="$(mktemp -d)" && mkdir "$DEMO/state" "$DEMO/project"
 printf '%s\n' "$MP" "$DEMO"
 ```
 
 确认两行都是绝对路径。若命令失败就停下。Check both paths are absolute. Stop if any command fails.
+
+用同一配置检查 Bun。若缺失或低于 1.5.0，执行下方注释中的 `magpie-rust plugin host setup-bun` 安装私有运行时，再检查一次。
+
+Check Bun with the same configuration. If it is missing or older than 1.5.0, uncomment the setup command to install a private runtime, then repeat the check.
+
+```sh
+"$MP" --home "$DEMO/state" plugin host bun --json
+# "$MP" --home "$DEMO/state" plugin host setup-bun
+```
 
 ```sh
 curl -fLsS https://registry.npmjs.org/@magpie-community/tools-calc/-/tools-calc-0.1.0.tgz \

@@ -32,16 +32,8 @@ pub(super) const NO_BUN: &str = "Bun unavailable; install Bun and put its direct
 #[cfg(not(target_os = "macos"))]
 pub(super) const NO_BUN: &str = "Bun unavailable, install Bun separately and put it on PATH";
 
-#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg(all(unix, test))]
 const UNSAFE_BUN: &str = "Bun unavailable; skipped an unverified macOS fallback Bun binary (must be a non-world-writable executable inside ~/.bun, /opt/homebrew, or /usr/local owned by your user or root). Fix its permissions/ownership or put a trusted Bun directory on PATH";
-
-#[cfg(target_os = "macos")]
-const NO_BUN_HINT: &str = "Install Bun and put its directory on PATH, or install a standard copy at ~/.bun/bin/bun, /opt/homebrew/bin/bun, or /usr/local/bin/bun (owned by your user or root and not world-writable), then retry the probe.";
-#[cfg(not(target_os = "macos"))]
-const NO_BUN_HINT: &str = "Install Bun and put its directory on PATH, then retry the probe.";
-
-#[cfg(any(target_os = "macos", all(unix, test)))]
-const UNSAFE_BUN_HINT: &str = "Skipped an unverified macOS fallback Bun binary. Verify ownership (your user or root), remove world-write permissions and external symlinks under ~/.bun, /opt/homebrew, or /usr/local, or put a trusted Bun directory on PATH, then retry the probe.";
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
 const MAX_SYMLINK_HOPS: usize = 16;
@@ -399,26 +391,6 @@ fn verified_locations(cfg: &FallbackConfig) -> Vec<std::result::Result<PathBuf, 
 
 pub(super) async fn bun() -> Result<PathBuf> {
     super::bun::runtime().await
-}
-
-#[cfg(any(target_os = "macos", all(unix, test)))]
-fn bun_issue_for(result: Result<PathBuf>) -> Option<&'static str> {
-    match result {
-        Ok(_) => None,
-        Err(err) if err == UNSAFE_BUN => Some(UNSAFE_BUN_HINT),
-        Err(_) => Some(NO_BUN_HINT),
-    }
-}
-
-pub(super) async fn bun_issue() -> Option<&'static str> {
-    #[cfg(target_os = "macos")]
-    {
-        bun_issue_for(bun().await)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        bun().await.err().map(|_| NO_BUN_HINT)
-    }
 }
 
 pub(super) struct Worker {
@@ -871,7 +843,6 @@ mod tests {
 
         // Nothing installed yet.
         assert_eq!(resolve_bun_with(Some(gui_path), Some(&cfg)), Err(NO_BUN));
-        assert_eq!(bun_issue_for(Err(NO_BUN)), Some(NO_BUN_HINT));
 
         // Intel Homebrew (/usr/local/bin/bun -> ../Cellar/bun/1.5.0/bin/bun).
         let intel_real = root.join("usr/local/Cellar/bun/1.5.0/bin/bun");
@@ -916,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_fallback_rejects_unsafe_candidates_and_gives_recovery_hint() {
+    fn macos_fallback_rejects_unsafe_candidates() {
         let gui_path = OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin");
 
         // 1. World-writable binary.
@@ -926,7 +897,6 @@ mod tests {
             write_exec(&root.join("home/.bun/bin/bun"), 0o777);
             let res = resolve_bun_with(Some(gui_path), Some(&fallback_in(&root)));
             assert_eq!(res, Err(UNSAFE_BUN));
-            assert_eq!(bun_issue_for(res), Some(UNSAFE_BUN_HINT));
         }
 
         // 2. World-writable parent directory.

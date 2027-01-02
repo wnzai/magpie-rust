@@ -450,6 +450,44 @@ mod tests {
         assert!(proxy.proxy_for_url(&remote).is_some());
     }
 
+    #[tokio::test]
+    async fn localhost_bypasses_explicit_proxy_on_the_wire() {
+        use axum::{Router, http::HeaderMap, routing::post};
+        use tokio::net::TcpListener;
+
+        // Keep the URL and Host as localhost, but don't depend on the OS
+        // resolver or another listener owning the same port on ::1.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let policy =
+            UpstreamProxy::parse(&format!("http://{}", proxy.local_addr().unwrap())).unwrap();
+        let client = policy
+            .apply_to_builder(reqwest::Client::builder().resolve("localhost", addr))
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(|headers: HeaderMap| async move { headers["host"].to_str().unwrap().to_owned() }),
+        );
+        let server = tokio::spawn(async move { axum::serve(upstream, app).await.unwrap() });
+        let host = format!("localhost:{}", addr.port());
+        let request = client
+            .post(format!("http://{host}/v1/messages"))
+            .json(&serde_json::json!({"model":"m"}));
+        tokio::select! {
+            biased;
+            _ = proxy.accept() => panic!("localhost was sent to the proxy"),
+            result = request.send() => {
+                let response = result.unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.text().await.unwrap(), host);
+            }
+        }
+        server.abort();
+    }
+
     #[test]
     fn no_proxy_matching_handles_domains_ports_and_cidr() {
         let api = Url::parse("https://api.example.com/v1/messages").unwrap();

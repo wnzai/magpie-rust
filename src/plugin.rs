@@ -33,7 +33,7 @@ pub(crate) struct PluginArgs {
 
 /// Parse only standard host arguments. A different configuration root cannot be
 /// diagnosed against the router's local registry.
-pub(crate) async fn mcp_start_issue(argv: &[String]) -> Option<(&'static str, &'static str)> {
+pub(crate) async fn mcp_start_issue(argv: &[String]) -> Option<(&'static str, String)> {
     let matches = PluginArgs::augment_args(clap::Command::new("plugin"))
         .try_get_matches_from(&argv[1..])
         .ok()?;

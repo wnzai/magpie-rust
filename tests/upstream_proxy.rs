@@ -482,10 +482,6 @@ async fn upstream_proxy_routing_default_direct_env_and_loopback_bypass() {
     add_provider("remote-http", "http://mock.upstream.invalid:8080");
     add_provider("remote-https", "https://mock.upstream.invalid");
     add_provider("local-ip", &format!("http://{local_up_addr}"));
-    add_provider(
-        "local-host",
-        &format!("http://localhost:{}", local_up_addr.port()),
-    );
 
     let proxy_url_with_auth = format!("http://alice:top-secret@{proxy_addr}");
     let (_gw_explicit, addr_explicit) = spawn_gateway(
@@ -553,20 +549,20 @@ async fn upstream_proxy_routing_default_direct_env_and_loopback_bypass() {
         );
     }
 
-    // 2c. Loopback targets (127.0.0.1 and localhost) ALWAYS bypass the proxy!
+    // 2c. This mock owns only the IPv4 endpoint. The localhost wire test
+    // in upstream_proxy.rs pins DNS to its listener on the client builder.
     let hits_before_local = proxy_hits.lock().unwrap().len();
-    for target in ["local-ip/m", "local-host/m"] {
-        let r = client
-            .post(format!("http://{addr_explicit}/v1/messages"))
-            .header("anthropic-version", "2023-06-01")
-            .json(&sample_anthropic_body(target))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200, "loopback target {target} failed");
-        let v: Value = r.json().await.unwrap();
-        assert_eq!(v["content"][0]["text"], "direct-local");
-    }
+    let r = client
+        .post(format!("http://{addr_explicit}/v1/messages"))
+        .header("anthropic-version", "2023-06-01")
+        .json(&sample_anthropic_body("local-ip/m"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "loopback IP target failed");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["content"][0]["text"], "direct-local");
+    assert_eq!(*local_hits.lock().unwrap(), 2);
     assert_eq!(
         proxy_hits.lock().unwrap().len(),
         hits_before_local,
