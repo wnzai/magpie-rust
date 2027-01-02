@@ -703,3 +703,63 @@ fn test_sandbox_blocks_inherited_client_paths_before_writes() {
         check("codex", "CODEX_HOME", &link.join("outside"));
     }
 }
+
+#[test]
+fn ambiguous_gemini_env_stops_connect_and_bind_before_writing() {
+    let h = connected(None);
+    let dir = h.path.join(".gemini");
+    fs::create_dir_all(&dir).unwrap();
+    for original in [
+        "GEMINI_API_KEY=TEST_PRIVATE\r\nGEMINI_API_KEY=second\r\n",
+        "export GOOGLE_GEMINI_BASE_URL=TEST_PRIVATE\n",
+        "NOTE=\"first\nGEMINI_API_KEY=TEST_PRIVATE\nlast\"\n",
+    ] {
+        fs::write(dir.join(".env"), original).unwrap();
+        for args in [
+            &["connect", "gemini"][..],
+            &["gemini", "demo/claude-opus-5-5"],
+        ] {
+            assert!(fails(&h.path, args).contains(".env"));
+            assert_eq!(fs::read_to_string(dir.join(".env")).unwrap(), original);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
+fn deleted_managed_opencode_file_does_not_switch_to_sibling() {
+    for (managed, sibling) in [
+        ("opencode.jsonc", "opencode.json"),
+        ("opencode.json", "opencode.jsonc"),
+    ] {
+        let h = connected(None);
+        let dir = h.path.join(".config/opencode");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(managed), "{}").unwrap();
+        ok(&h.path, &["connect", "opencode"]);
+        fs::remove_file(dir.join(managed)).unwrap();
+        fs::write(dir.join(sibling), "{}").unwrap();
+        for cmd in ["connect", "disconnect"] {
+            fails(&h.path, &[cmd, "opencode"]);
+            assert_eq!(fs::read_to_string(dir.join(sibling)).unwrap(), "{}");
+            assert!(!dir.join(managed).exists());
+            assert!(dir.join(format!("{managed}.magpie-rust.bak")).exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn aliased_client_files_fail_before_batch_writes() {
+    let h = connected(None);
+    ok(&h.path, &["reset"]);
+    let dir = h.path.join(".config/opencode");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(h.settings(), "{}").unwrap();
+    std::os::unix::fs::symlink(h.settings(), dir.join("opencode.json")).unwrap();
+    for cmd in ["connect", "disconnect"] {
+        assert!(fails(&h.path, &[cmd, "all"]).contains("share a configuration file"));
+        assert_eq!(h.read(), "{}");
+        assert_eq!(h.sidecars(), 0);
+    }
+}

@@ -166,13 +166,16 @@ fn check_test_path(path: &Path) -> io::Result<()> {
     ))
 }
 
-fn lock_client_path(home: Option<&Path>, client_path: &Path) -> io::Result<ClientLockGuard> {
+fn lock_client_path(
+    home: Option<&Path>,
+    client_path: &Path,
+    key: &Path,
+) -> io::Result<ClientLockGuard> {
     check_test_path(client_path)?;
     let lock_dir = lock_dir_for(home, client_path);
     check_test_path(&lock_dir)?;
     fs::create_dir_all(&lock_dir)
         .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, &lock_dir)))?;
-    let key = normalize_for_lock(client_path);
     let lock_path = lock_dir.join(format!(
         "{}.lock",
         digest(key.as_os_str().as_encoded_bytes())
@@ -888,6 +891,15 @@ impl File {
         if (self.meta.is_some() || self.saved.is_some()) && !self.intact() {
             return Err(self.rebind_error());
         }
+        if self.name == "gemini-env" {
+            gemini_env::validate(
+                self.saved
+                    .as_deref()
+                    .or(self.before.as_deref())
+                    .unwrap_or_default(),
+            )
+            .map_err(io::Error::other)?;
+        }
         self.preflight_write_dirs()
     }
 
@@ -1543,6 +1555,13 @@ fn resolve_opencode_path(dir: &Path) -> (PathBuf, Option<String>) {
     let json_path = dir.join("opencode.json");
     let jsonc_exists = jsonc_path.exists();
     let json_exists = json_path.exists();
+    // A removed managed file must still be reported by doctor and disconnect.
+    if !jsonc_exists && has_magpie_sidecars(&jsonc_path) && !has_magpie_sidecars(&json_path) {
+        return (jsonc_path, None);
+    }
+    if !json_exists && has_magpie_sidecars(&json_path) && !has_magpie_sidecars(&jsonc_path) {
+        return (json_path, None);
+    }
     if jsonc_exists && json_exists {
         if !has_magpie_sidecars(&jsonc_path) && has_magpie_sidecars(&json_path) {
             let note = format!(
@@ -1798,7 +1817,9 @@ fn lock_wire_targets<'a>(
     targets.dedup_by(|a, b| a.1 == b.1);
     targets
         .into_iter()
-        .map(|(name, _, path)| lock_client_path(home, path).map_err(|e| format!("{name}: {e}")))
+        .map(|(name, key, path)| {
+            lock_client_path(home, path, &key).map_err(|e| format!("{name}: {e}"))
+        })
         .collect()
 }
 
@@ -1832,8 +1853,12 @@ pub(crate) fn wire_batch_with_rollback(
     )?;
     // Load and preflight every target file before mutating any of them.
     let mut loaded: Vec<(File, Option<&str>)> = Vec::with_capacity(matched.len());
+    let mut destinations = std::collections::BTreeSet::new();
     for (name, path, target) in matched {
         let file = File::load(name, path).map_err(|e| format!("{name}: {e}"))?;
+        if !destinations.insert(normalize_for_lock(&file.write_path)) {
+            return Err("client bindings share a configuration file".into());
+        }
         file.preflight_write().map_err(|e| format!("{name}: {e}"))?;
         loaded.push((file, target));
     }
@@ -2148,17 +2173,19 @@ pub(crate) fn report_with(
     if matches!(action, Some((_, true))) && crate::background::is_active_gateway_listen(addr) {
         report["gateway_running"] = json!(true);
     }
-    let mut _locks = Vec::new();
-    if !preview && let Some((client, _)) = &action {
-        for (name, path) in &files {
-            if matches_client(name, &client.client) {
-                _locks.push(
-                    lock_client_path(lock_home.as_deref(), path)
-                        .map_err(|e| format!("{name}: {e}"))?,
-                );
-            }
-        }
-    }
+    // Share the sorted, deduplicated lock order with bind and rewire.
+    let locks = if !preview && let Some((client, _)) = &action {
+        lock_wire_targets(
+            lock_home.as_deref(),
+            files
+                .iter()
+                .filter(|(name, _)| matches_client(name, &client.client))
+                .map(|(name, path)| (*name, path)),
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut destinations = std::collections::BTreeSet::new();
     let mut plans = Vec::new();
     let mut restored_clients = std::collections::BTreeSet::new();
     let mut restored_listens = std::collections::BTreeSet::new();
@@ -2176,6 +2203,9 @@ pub(crate) fn report_with(
             opencode_included = true;
         }
         let file = File::load(name, path).map_err(|e| format!("{name}: {e}"))?;
+        if action.is_some() && !destinations.insert(normalize_for_lock(&file.write_path)) {
+            return Err("client bindings share a configuration file".into());
+        }
         if action.is_none()
             && !preview
             && file.before.is_some()
@@ -2360,7 +2390,7 @@ pub(crate) fn report_with(
         }
     }
     let applied = routes.map(|_| ResetApplied {
-        _locks: std::mem::take(&mut _locks),
+        _locks: locks,
         snapshots: applied_snapshots,
         routes: route_restores,
     });

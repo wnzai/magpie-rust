@@ -35,13 +35,41 @@ fn parse(bytes: &[u8], what: &str) -> Result<Vec<Line>, String> {
         let (name, value) = trimmed
             .split_once('=')
             .ok_or_else(|| format!("{what} has an ambiguous .env line"))?;
-        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        // Unmanaged assignments are copied verbatim. Recognize their optional
+        // export prefix and whitespace, but require the exact spelling that
+        // the installer replaces for managed names.
+        let plain = name.trim_end();
+        let plain = plain
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map_or(plain, str::trim_start);
+        if plain.is_empty()
+            || !plain
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+            || (matches!(plain, BASE | KEY) && plain != name)
+        {
             return Err(format!("{what} has an ambiguous assignment"));
         }
         let v = value.trim();
-        if v.ends_with('\\')
-            || matches!(v.chars().next(),Some(c @ ('"'|'\''|'`')) if v.len()<2 || !v.ends_with(c))
-        {
+        if let Some(quote @ ('"' | '\'' | '`')) = v.chars().next() {
+            let mut escaped = false;
+            let mut closed = false;
+            for (i, c) in v.char_indices().skip(1) {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == quote {
+                    let tail = v[i + 1..].trim_start();
+                    closed = tail.is_empty() || tail.starts_with('#');
+                    break;
+                }
+            }
+            if !closed {
+                return Err(format!("{what} has an unsupported multi-line value"));
+            }
+        } else if v.ends_with('\\') {
             return Err(format!("{what} has an unsupported multi-line value"));
         }
         let managed = match name {
@@ -66,6 +94,11 @@ fn parse(bytes: &[u8], what: &str) -> Result<Vec<Line>, String> {
         });
     }
     Ok(out)
+}
+
+/// Reject ambiguous input before binding, using the restore grammar.
+pub(super) fn validate(bytes: &[u8]) -> Result<(), String> {
+    parse(bytes, "original .env").map(drop)
 }
 
 fn value(line: &Line) -> Option<&str> {
@@ -229,6 +262,19 @@ mod tests {
             panic!()
         };
         assert_eq!(bytes, b"GOOGLE_GEMINI_BASE_URL=http://old\nUSER_FLAG=yes\n");
+    }
+
+    #[test]
+    fn unrelated_export_and_quoted_comments_survive_binding_and_restore() {
+        let orig = b"export NOTE = \"a # b\" # keep\r\nA.B-C='ok' # note\r\n";
+        validate(orig).unwrap();
+        let installed = [orig.as_slice(), b"GOOGLE_GEMINI_BASE_URL=local\r\n"].concat();
+        let edited = [installed.as_slice(), b"LATER=1\r\n"].concat();
+        assert_eq!(
+            restore(Some(orig), &installed, &edited),
+            Ok(Restored::Write([orig.as_slice(), b"LATER=1\r\n"].concat()))
+        );
+        assert!(validate(b"NOTE=\"unfinished\\\"\nGEMINI_API_KEY=demo\n").is_err());
     }
 
     #[test]
