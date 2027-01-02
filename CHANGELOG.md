@@ -9,6 +9,7 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ### Fixed
 
+- An idle gateway no longer polls upstreams or proxies. The dashboard shows when the last TCP check ran and what it checked.
 - Providers sharing an OAuth refresh token, client and token endpoint now share the same retry window after a failed exchange. Independent grants can still refresh concurrently.
 - On oversized output or timeout, `quota --antigravity-usage` stops the agy process group on Unix or its job on Windows, including children holding stdout open.
 
