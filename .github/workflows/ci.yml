@@ -9,6 +9,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Snapshot runner client directories
+        run: python -I scripts/test_sandbox.py --snapshot "${{ runner.temp }}/client-state.json"
+      - run: python -I scripts/test_client_isolation.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -127,11 +130,17 @@ jobs:
         timeout-minutes: 3
         run: python3 -IB tests/mcp_journey.py target/debug/magpie-rust "$MAGPIE_TEST_BUN"
       - run: cargo clippy --locked --all-targets
+      - name: Check runner client directories stayed unchanged
+        if: always()
+        run: python -I scripts/test_sandbox.py --verify "${{ runner.temp }}/client-state.json"
   windows:
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Snapshot runner client directories
+        run: python -I scripts/test_sandbox.py --snapshot "${{ runner.temp }}/client-state.json"
+      - run: python -I scripts/test_client_isolation.py
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - name: Exercise plugin entry paths, settings and skill revocation with Bun on Windows
@@ -164,6 +173,9 @@ jobs:
           # The integration test pins each archive's SHA-512 before unpacking.
           $env:MAGPIE_TEST_AGENT_DIST = $dir
           cargo test --locked --test agent_minimax_design
+      - name: Check runner client directories stayed unchanged
+        if: always()
+        run: python -I scripts/test_sandbox.py --verify "${{ runner.temp }}/client-state.json"
   msrv:
     runs-on: ubuntu-latest
     steps:

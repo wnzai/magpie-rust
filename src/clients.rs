@@ -140,8 +140,36 @@ fn lock_dir_for(home: Option<&Path>, client_path: &Path) -> PathBuf {
         .join(".magpie-rust-locks")
 }
 
+// Integration tests spawn the normal CLI, so cfg(test) alone is insufficient.
+// Resolve existing ancestors too: the client directory may itself be a link.
+fn check_test_path(path: &Path) -> io::Result<()> {
+    let root = match env::var_os("MAGPIE_RUST_TEST_SANDBOX") {
+        Some(root) => PathBuf::from(root),
+        None if cfg!(test) => env::temp_dir(),
+        None => return Ok(()),
+    };
+    let root = fs::canonicalize(root)?;
+    let absolute = std::path::absolute(path)?;
+    for ancestor in absolute.ancestors() {
+        match fs::canonicalize(ancestor) {
+            Ok(dir) if dir.starts_with(&root) && root.parent().is_some() => return Ok(()),
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && ancestor.file_name().is_some() => {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "refusing client path outside test sandbox",
+    ))
+}
+
 fn lock_client_path(home: Option<&Path>, client_path: &Path) -> io::Result<ClientLockGuard> {
+    check_test_path(client_path)?;
     let lock_dir = lock_dir_for(home, client_path);
+    check_test_path(&lock_dir)?;
     fs::create_dir_all(&lock_dir)
         .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, &lock_dir)))?;
     let key = normalize_for_lock(client_path);
@@ -167,6 +195,7 @@ fn lock_client_path(home: Option<&Path>, client_path: &Path) -> io::Result<Clien
 }
 
 fn write_with_mode(path: &Path, data: &[u8], new: bool, mode: Option<u32>) -> io::Result<()> {
+    check_test_path(path)?;
     crate::paths::write_atomic(path, data, new, mode)
         .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, path)))
 }
@@ -644,6 +673,7 @@ impl File {
     }
 
     fn load_path(name: &'static str, path: PathBuf, migrate: bool) -> io::Result<Self> {
+        check_test_path(&path)?;
         if migrate {
             crate::legacy::migrate_client_backup(&path)?;
         }
@@ -700,6 +730,10 @@ impl File {
         })
     }
     fn verify_unchanged(&self) -> io::Result<()> {
+        check_test_path(&self.path)?;
+        if read(&self.marker)? != self.meta_raw || read(&self.backup)? != self.saved {
+            return Err(io::Error::other("binding sidecars changed"));
+        }
         let current = crate::paths::resolve_file(&self.path)?;
         if current.write_path != self.write_path || current.is_symlink != self.is_symlink {
             return Err(io::Error::other("configuration changed"));
@@ -734,7 +768,8 @@ impl File {
                     .saved
                     .as_deref()
                     .is_some_and(|b| digest(b) == m["original"])
-                && m["existed"].is_boolean()
+                && (m["existed"] == true
+                    || (m["existed"] == false && self.saved.as_deref() == Some(b"")))
         })
     }
     /// Client settings changed since connect, but the backup and marker are
@@ -981,7 +1016,6 @@ impl File {
         route: Option<(Option<&str>, &str)>,
     ) -> io::Result<()> {
         self.check_codex_profile()?;
-        self.verify_unchanged()?;
         self.ensure_writable()?;
         let owner = registry_owner();
         if self.meta.is_some() || self.saved.is_some() {
@@ -1068,7 +1102,6 @@ impl File {
         Ok(())
     }
     fn apply(&self, connect: bool, data: &[u8], addr: SocketAddr) -> io::Result<()> {
-        self.verify_unchanged()?;
         if connect || !data.is_empty() || self.meta.as_ref().is_some_and(|m| m["existed"] == true) {
             self.ensure_writable()?;
         }
@@ -1266,7 +1299,11 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                             .and_then(|r| r.get(name))
                             .and_then(Value::as_bool)
                             .unwrap_or(true);
-                        if did_restore {
+                        if did_restore && name == "codex" && data["codex_edits_preserved"] == true {
+                            out.push_str(&format!(
+                                "  ✓ {name:<9} disconnected (later edits preserved)\n"
+                            ));
+                        } else if did_restore {
                             out.push_str(&format!(
                                 "  ✓ {name:<9} disconnected (original config restored)\n"
                             ));
@@ -1606,8 +1643,10 @@ struct FileSnapshot {
 }
 
 impl FileSnapshot {
-    fn from_file(file: &File) -> Self {
-        Self {
+    // Never roll back a file that failed verification before our first write.
+    fn verified(file: &File) -> io::Result<Self> {
+        file.verify_unchanged()?;
+        Ok(Self {
             path: file.path.clone(),
             write_path: file.write_path.clone(),
             is_symlink: file.is_symlink,
@@ -1620,7 +1659,7 @@ impl FileSnapshot {
             meta_raw: file.meta_raw.clone(),
             marker_mode: file.marker_mode,
             parent_existed: file.parent_existed,
-        }
+        })
     }
 
     fn rollback(&self) {
@@ -1687,7 +1726,8 @@ impl ClientWireTransaction {
         file: &File,
         apply: impl FnOnce() -> io::Result<()>,
     ) -> Result<(), String> {
-        self.snapshots.push(FileSnapshot::from_file(file));
+        self.snapshots
+            .push(FileSnapshot::verified(file).map_err(|err| format!("{}: {err}", file.name))?);
         apply().map_err(|err| format!("{}: {err}", file.name))
     }
 
@@ -2222,6 +2262,19 @@ pub(crate) fn report_with(
     if opencode_included && let Some(note) = opencode_notice {
         report["client_notices"] = json!([note]);
     }
+    if plans.iter().any(|(file, connect, data)| {
+        file.name == "codex" && !connect && !data.is_empty() && file.saved.as_deref() != Some(data)
+    }) {
+        let mut notices = report["client_notices"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        notices.push(json!(
+            "Codex config.toml differs from the original because later user edits are preserved."
+        ));
+        report["client_notices"] = json!(notices);
+        report["codex_edits_preserved"] = json!(true);
+    }
     if restored_clients.contains("claude") {
         let mut notices = report["client_notices"]
             .as_array()
@@ -2296,8 +2349,10 @@ pub(crate) fn report_with(
     }
     let mut applied_snapshots = Vec::with_capacity(plans.len());
     for (file, connect, data) in plans {
-        applied_snapshots.push(FileSnapshot::from_file(&file));
-        if let Err(err) = file.apply(connect, &data, addr) {
+        if let Err(err) = FileSnapshot::verified(&file).and_then(|snapshot| {
+            applied_snapshots.push(snapshot);
+            file.apply(connect, &data, addr)
+        }) {
             for snap in applied_snapshots.iter().rev() {
                 snap.rollback();
             }
@@ -2748,4 +2803,26 @@ pub(crate) fn report_with(
         }
     }
     Ok((report, applied))
+}
+
+#[cfg(test)]
+#[test]
+fn changed_files_never_enter_the_rollback_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    for suffix in ["", ".magpie-rust.bak", ".magpie-rust.json"] {
+        let file = File::load("codex", path.clone()).unwrap();
+        let changed = dir.path().join(format!("config.toml{suffix}"));
+        fs::write(&changed, "later edit").unwrap();
+        let mut tx = ClientWireTransaction {
+            _locks: vec![],
+            snapshots: vec![],
+            notices: vec![],
+            committed: false,
+        };
+        assert!(tx.apply_file(&file, || Ok(())).is_err());
+        drop(tx);
+        assert_eq!(fs::read_to_string(&changed).unwrap(), "later edit");
+        fs::remove_file(changed).unwrap();
+    }
 }

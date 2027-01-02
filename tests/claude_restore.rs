@@ -613,3 +613,93 @@ fn bind_and_reset_keep_unknown_registry_fields_and_prior_routes() {
         assert_eq!(reg["agent_routes"]["claude"], model);
     }
 }
+
+#[test]
+fn codex_refuses_stale_backup_or_inconsistent_existence_flag() {
+    for change in ["backup", "marker", "model"] {
+        let h = connected(Some(ORIGINAL));
+        let config = h.path.join(".codex/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "model = 'previous'\n").unwrap();
+        ok(&h.path, &["codex", "demo/claude-opus-5-5"]);
+        let backup = config.with_file_name("config.toml.magpie-rust.bak");
+        let marker = config.with_file_name("config.toml.magpie-rust.json");
+        match change {
+            "backup" => {
+                fs::write(&backup, "# keep this comment\r\nmodel = \"original\"\r\n").unwrap()
+            }
+            "marker" => {
+                let mut meta: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+                meta["existed"] = json!(false);
+                fs::write(&marker, meta.to_string()).unwrap();
+            }
+            _ => fs::write(&config, "model = 'later'\n").unwrap(),
+        }
+        let snapshot = || [&config, &backup, &marker].map(|p| fs::read(p).unwrap());
+        let before = snapshot();
+        for command in [
+            &["disconnect", "codex"][..],
+            &["reset"],
+            &["reset", "--dry-run"],
+        ] {
+            assert!(fails(&h.path, command).contains("codex"));
+            assert_eq!(snapshot(), before);
+        }
+    }
+}
+
+#[test]
+fn codex_disconnect_reports_preserved_edits() {
+    let h = connected(Some(ORIGINAL));
+    ok(&h.path, &["codex", "demo/claude-opus-5-5"]);
+    let config = h.path.join(".codex/config.toml");
+    let data = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{data}\n[projects.work]\ntrust_level = 'trusted'\n"),
+    )
+    .unwrap();
+    let out = ok(&h.path, &["disconnect", "codex"]);
+    assert!(out.contains("later edits preserved"), "{out}");
+    assert!(!out.contains("original config restored"));
+    assert!(fs::read_to_string(config).unwrap().contains("trusted"));
+}
+
+#[test]
+fn test_sandbox_blocks_inherited_client_paths_before_writes() {
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path().join("sandbox");
+    fs::create_dir(&root).unwrap();
+    let outside = outer.path().join("outside");
+    let check = |client: &str, key: &str, path: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+            .env("HOME", &root)
+            .env("USERPROFILE", &root)
+            .env("XDG_CONFIG_HOME", root.join(".config"))
+            .env("MAGPIE_RUST_TEST_SANDBOX", &root)
+            .env(key, path)
+            .args(["connect", client])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("outside test sandbox"),
+            "{err}"
+        );
+        assert!(!outside.exists());
+    };
+    for (name, key) in [
+        ("codex", "CODEX_HOME"),
+        ("claude", "CLAUDE_CONFIG_DIR"),
+        ("opencode", "OPENCODE_CONFIG"),
+        ("gemini", "GEMINI_CONFIG_DIR"),
+    ] {
+        check(name, key, &outside);
+    }
+    #[cfg(unix)]
+    {
+        let link = root.join("link");
+        std::os::unix::fs::symlink(outer.path(), &link).unwrap();
+        check("codex", "CODEX_HOME", &link.join("outside"));
+    }
+}

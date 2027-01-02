@@ -1,0 +1,7 @@
+# Cargo also invokes runners for "cargo run". The launchers pass ordinary
+# binaries through unchanged and isolate only Rust test harnesses.
+[target.'cfg(unix)']
+runner = "./scripts/test-runner.sh"
+
+[target.'cfg(windows)']
+runner = "./scripts/test-runner.cmd"
