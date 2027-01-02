@@ -641,7 +641,7 @@ fn openai_finish_to_gemini(finish: Option<&str>) -> &'static str {
 // A successful-looking payload can still carry an upstream error. Only
 // missing or null error fields are compatible with a successful translation.
 fn has_upstream_error(v: &V) -> bool {
-    !v["error"].is_null()
+    !v.is_object() || v["type"] == "error" || !v["error"].is_null()
 }
 
 /// Translates a pre-validated Anthropic Messages JSON value into Gemini GenerateContent JSON.
@@ -650,31 +650,29 @@ pub fn from_anthropic_value(v: &V) -> Option<Bytes> {
         return None;
     }
     let mut parts = Vec::new();
-    if let Some(content) = v.get("content").and_then(V::as_array) {
-        for block in content {
-            match block.get("type").and_then(V::as_str) {
-                Some("text") => {
-                    if let Some(t) = block.get("text").and_then(V::as_str) {
-                        parts.push(json!({"text": t}));
-                    }
+    for block in v.get("content")?.as_array()? {
+        match block.get("type").and_then(V::as_str) {
+            Some("text") => {
+                if let Some(t) = block.get("text").and_then(V::as_str) {
+                    parts.push(json!({"text": t}));
                 }
-                Some("thinking") => {
-                    if let Some(t) = block.get("thinking").and_then(V::as_str) {
-                        parts.push(json!({"text": t, "thought": true}));
-                    }
-                }
-                Some("tool_use") => {
-                    if let Some(name) = block.get("name").and_then(V::as_str) {
-                        let args = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                        let mut fc = json!({"name": name, "args": args});
-                        if let Some(id) = block.get("id").and_then(V::as_str) {
-                            fc["id"] = json!(id);
-                        }
-                        parts.push(json!({"functionCall": fc}));
-                    }
-                }
-                _ => {}
             }
+            Some("thinking") => {
+                if let Some(t) = block.get("thinking").and_then(V::as_str) {
+                    parts.push(json!({"text": t, "thought": true}));
+                }
+            }
+            Some("tool_use") => {
+                if let Some(name) = block.get("name").and_then(V::as_str) {
+                    let args = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                    let mut fc = json!({"name": name, "args": args});
+                    if let Some(id) = block.get("id").and_then(V::as_str) {
+                        fc["id"] = json!(id);
+                    }
+                    parts.push(json!({"functionCall": fc}));
+                }
+            }
+            _ => {}
         }
     }
     let finish = anthropic_stop_to_gemini(v.get("stop_reason").and_then(V::as_str));
@@ -748,30 +746,37 @@ const MAX_GEMINI_TOOL_BYTES: usize = 1_048_576;
 const MAX_GEMINI_TOOLS: usize = 128;
 const GEMINI_STREAM_ERROR_SSE: &[u8] = b"data: {\"error\":{\"code\":502,\"message\":\"Invalid or interrupted upstream stream\",\"status\":\"INTERNAL\"}}\n\n";
 
-fn sse_data_json(event: &[u8]) -> Option<V> {
-    let text = std::str::from_utf8(event)
-        .ok()?
+enum Frame {
+    Skip,
+    Done,
+    Data(V),
+}
+
+fn stream_frame(chunk: usage::Chunk) -> Result<Frame, ()> {
+    let text = std::str::from_utf8(&chunk.bytes)
+        .map_err(|_| ())?
         .trim_start_matches('\u{feff}');
-    let mut data: Option<std::borrow::Cow<'_, str>> = None;
-    for line in text.split(['\r', '\n']) {
-        if let Some(rest) = line.strip_prefix("data:") {
-            let trimmed = rest.strip_prefix(' ').unwrap_or(rest);
-            match &mut data {
-                None => data = Some(std::borrow::Cow::Borrowed(trimmed)),
-                Some(existing) => {
-                    let buf = existing.to_mut();
-                    buf.push('\n');
-                    buf.push_str(trimmed);
-                }
-            }
-        }
+    if text.split(['\r', '\n']).any(|line| {
+        line.strip_prefix("event:")
+            .is_some_and(|name| name.trim() == "error")
+    }) {
+        return Err(());
     }
-    let data = data?;
-    let trimmed = data.trim();
-    if trimmed.is_empty() || trimmed == "[DONE]" {
-        return None;
+    let data = crate::bridge::extract_sse_data(&chunk.bytes).ok_or(())?;
+    let data = data.trim();
+    let value = match chunk.parsed {
+        Some(v) => v,
+        None if data.is_empty() => return Ok(Frame::Skip),
+        None if data == "[DONE]" => return Ok(Frame::Done),
+        None => serde_json::from_str(data).map_err(|_| ())?,
+    };
+    // The cached Value can lose the sticky error seen by the wire scanner.
+    if has_upstream_error(&value)
+        || (!data.is_empty() && crate::sse::has_shadowed_error(data.as_bytes(), &value))
+    {
+        return Err(());
     }
-    serde_json::from_str(trimmed).ok()
+    Ok(Frame::Data(value))
 }
 
 fn parse_tool_args_object(raw: &str) -> Result<V, io::Error> {
@@ -800,7 +805,7 @@ pub fn from_anthropic_stream(
         let mut saw_message_stop = false;
 
         while let Some(item) = events.next().await {
-            let mut chunk = match item {
+            let chunk = match item {
                 Ok(c) => c,
                 Err(e) => {
                     yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
@@ -815,16 +820,16 @@ pub fn from_anthropic_stream(
             if let Some(o) = chunk.tokens.output() {
                 output_tokens = o;
             }
-            let Some(v) = chunk.parsed.take().or_else(|| sse_data_json(&chunk.bytes)) else {
-                continue;
+            let v = match stream_frame(chunk) {
+                Ok(Frame::Data(v)) => v,
+                Ok(Frame::Skip | Frame::Done) => continue,
+                Err(()) => {
+                    yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                    yield Err(io::Error::other("upstream_anthropic_stream_error"));
+                    return;
+                }
             };
-            let kind = v.get("type").and_then(V::as_str);
-            if kind == Some("error") || has_upstream_error(&v) {
-                yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
-                yield Err(io::Error::other("upstream_anthropic_stream_error"));
-                return;
-            }
-            match kind {
+            match v.get("type").and_then(V::as_str) {
                 Some("message_start") => {
                     if let Some(i) = v["message"]["usage"]["input_tokens"].as_u64() {
                         input_tokens = i;
@@ -972,12 +977,13 @@ pub fn from_openai_chat_stream(
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         let mut finish_reason: Option<String> = None;
+        let mut saw_done = false;
         let mut tool_bufs: std::collections::BTreeMap<u64, (String, String, String)> =
             std::collections::BTreeMap::new();
         let mut tool_bytes = 0usize;
 
         while let Some(item) = events.next().await {
-            let mut chunk = match item {
+            let chunk = match item {
                 Ok(c) => c,
                 Err(e) => {
                     yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
@@ -992,14 +998,19 @@ pub fn from_openai_chat_stream(
             if let Some(o) = chunk.tokens.output() {
                 output_tokens = o;
             }
-            let Some(v) = chunk.parsed.take().or_else(|| sse_data_json(&chunk.bytes)) else {
-                continue;
+            let v = match stream_frame(chunk) {
+                Ok(Frame::Data(v)) => v,
+                Ok(Frame::Skip) => continue,
+                Ok(Frame::Done) => {
+                    saw_done = true;
+                    continue;
+                }
+                Err(()) => {
+                    yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                    yield Err(io::Error::other("upstream_openai_stream_error"));
+                    return;
+                }
             };
-            if has_upstream_error(&v) {
-                yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
-                yield Err(io::Error::other("upstream_openai_stream_error"));
-                return;
-            }
             if let Some(u) = v.get("usage").filter(|x| x.is_object()) {
                 if let Some(i) = u["prompt_tokens"].as_u64() {
                     input_tokens = i;
@@ -1061,12 +1072,19 @@ pub fn from_openai_chat_stream(
                         }
                     }
                 }
-                if let Some(fr) = choice.get("finish_reason").and_then(V::as_str) {
+                if let Some(fr) = choice.get("finish_reason").and_then(V::as_str)
+                    && !fr.trim().is_empty()
+                {
                     finish_reason = Some(fr.to_owned());
                 }
             }
         }
 
+        if !saw_done && finish_reason.is_none() {
+            yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+            yield Err(io::Error::other("incomplete chat stream"));
+            return;
+        }
         for (_, (id, name, buf)) in tool_bufs {
             if name.is_empty() {
                 continue;
@@ -1118,6 +1136,119 @@ pub fn from_openai_chat_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sse_data_json(event: &[u8]) -> Option<V> {
+        serde_json::from_str(&crate::bridge::extract_sse_data(event)?).ok()
+    }
+
+    #[test]
+    fn messages_rejects_invalid_envelopes() {
+        for v in [
+            json!([{"error":{"message":"boom"}}]),
+            json!([]),
+            json!("error"),
+            json!(0),
+            json!(false),
+            V::Null,
+            json!({}),
+            json!({"status":"error"}),
+            json!({"type":"error","content":[]}),
+            json!({"content":null}),
+            json!({"content":"oops"}),
+        ] {
+            assert!(from_anthropic_value(&v).is_none(), "{v}");
+        }
+        assert!(from_anthropic_value(&json!({"content":[]})).is_some());
+    }
+
+    #[test]
+    fn raw_errors_are_sticky_only_at_top_level() {
+        for error in envelopes().flatten() {
+            let raw = format!(r#"{{"\u0065rror":{error},"error":null}}"#);
+            let v: V = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                crate::sse::has_shadowed_error(raw.as_bytes(), &v),
+                !error.is_null()
+            );
+        }
+        let raw = r#"{"a":[{"error":1}],"text":"\"error\":true","error":null}"#;
+        let v = serde_json::from_str(raw).unwrap();
+        assert!(!crate::sse::has_shadowed_error(raw.as_bytes(), &v));
+    }
+
+    #[tokio::test]
+    async fn invalid_frames_abort_before_stop_even_with_cached_data() {
+        for raw in [
+            "\u{feff}event:error\r\ndata: {\"message\":\"failed\"}\r\n\r\n",
+            "event: error\n\n",
+            "data: [{\"error\":true}]\n\n",
+            "data: false\n\n",
+            "data: null\n\n",
+            "data: 0\n\n",
+            "data: \"oops\"\n\n",
+            "data: {\"error\":{},\ndata: \"\\u0065rror\":null}\n\n",
+            "data: malformed\n\n",
+        ] {
+            for cached in [true, false] {
+                for messages in [true, false] {
+                    let mut chunk = usage::Chunk::from(Bytes::from_static(raw.as_bytes()));
+                    if cached {
+                        chunk.parsed = sse_data_json(&chunk.bytes);
+                    }
+                    let end = if messages {
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    } else {
+                        "data: [DONE]\n\n"
+                    };
+                    let events = futures_util::stream::iter([
+                        Ok(chunk),
+                        Ok(Bytes::from_static(end.as_bytes()).into()),
+                    ]);
+                    let output: Vec<_> = if messages {
+                        from_anthropic_stream(events).collect().await
+                    } else {
+                        from_openai_chat_stream(events).collect().await
+                    };
+                    assert_eq!(output.len(), 2, "{raw}");
+                    assert_eq!(
+                        output[0].as_ref().unwrap().bytes.as_ref(),
+                        GEMINI_STREAM_ERROR_SSE
+                    );
+                    assert!(output[1].is_err());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_requires_a_terminal_signal() {
+        for (wire, valid) in [
+            ("data: {}\n\n", false),
+            ("data: {\"choices\":[{\"finish_reason\":\" \"}]}\n\n", false),
+            ("data: [DONE]\n\n", true),
+            (
+                "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+                true,
+            ),
+        ] {
+            let events =
+                futures_util::stream::iter([Ok(Bytes::from_static(wire.as_bytes()).into())]);
+            let output: Vec<_> = from_openai_chat_stream(events).collect().await;
+            if valid {
+                assert_eq!(output.len(), 1);
+                assert_eq!(
+                    sse_data_json(&output[0].as_ref().unwrap().bytes).unwrap()["candidates"][0]["finishReason"],
+                    "STOP"
+                );
+            } else {
+                assert_eq!(
+                    output[0].as_ref().unwrap().bytes.as_ref(),
+                    GEMINI_STREAM_ERROR_SSE
+                );
+                assert!(output[1].is_err());
+            }
+        }
+    }
 
     fn envelopes() -> impl Iterator<Item = Option<V>> {
         std::iter::once(None).chain(

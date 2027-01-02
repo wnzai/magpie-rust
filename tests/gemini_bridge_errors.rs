@@ -44,10 +44,9 @@ fn upstream(messages: bool, stream: bool, error: &Value) -> String {
     }
 }
 
-async fn check(protocol: &str, stream: bool, error: Value) {
-    let failed = !error.is_null();
-    let case = format!("{protocol} stream={stream} error={error}");
-    let body = upstream(protocol == "anthropic", stream, &error);
+async fn check(protocol: &str, stream: bool, body: String, failure_prefix: Option<&str>) {
+    let failed = failure_prefix.is_some();
+    let case = format!("{protocol} stream={stream} body={body}");
     let mime = if stream {
         "text/event-stream"
     } else {
@@ -159,7 +158,7 @@ async fn check(protocol: &str, stream: bool, error: Value) {
     if failed {
         assert_eq!(last["error"]["code"], 502, "{case}: {body}");
         assert!(!body.contains("STOP"), "{case}: {body}");
-        assert_eq!(text, if stream { "Hel" } else { "" }, "{case}");
+        assert_eq!(text, failure_prefix.unwrap(), "{case}");
     } else {
         assert_eq!(text, "Hello世界", "{case}");
         assert_eq!(last["candidates"][0]["finishReason"], "STOP", "{case}");
@@ -191,8 +190,93 @@ async fn gemini_bridge_error_envelopes() {
                 json!({}),
                 json!(""),
             ] {
-                check(protocol, stream, error).await;
+                let body = upstream(protocol == "anthropic", stream, &error);
+                let prefix = (!error.is_null()).then_some(if stream { "Hel" } else { "" });
+                check(protocol, stream, body, prefix).await;
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn messages_requires_a_content_array() {
+    for body in [
+        r#"[{"error":{"type":"server_error","message":"array boom"}}]"#,
+        "[]",
+        r#""upstream error string""#,
+        "0",
+        "false",
+        "null",
+        "{}",
+        r#"{"status":"error","message":"boom"}"#,
+        r#"{"content":null}"#,
+        r#"{"content":{}}"#,
+    ] {
+        check("anthropic", false, body.into(), Some("")).await;
+    }
+}
+
+#[tokio::test]
+async fn raw_error_keys_survive_caching_and_usage_normalization() {
+    for protocol in ["openai", "anthropic"] {
+        for stream in [false, true] {
+            let good = upstream(protocol == "anthropic", stream, &Value::Null);
+            let key = r#""error":null"#;
+            assert!(good.contains(key));
+            for fields in [
+                r#""error":{"type":"server_error","message":"boom"},"error":null"#,
+                r#""\u0065rror":false,"error":null"#,
+            ] {
+                let body = good
+                    .replace(key, fields)
+                    .replace(r#""input_tokens":7"#, r#""input_tokens":null"#);
+                check(
+                    protocol,
+                    stream,
+                    body,
+                    Some(if stream { "Hel" } else { "" }),
+                )
+                .await;
+            }
+            let nested = r#""metadata":[{"error":true}],"note":"\"error\": \"foo\"","error":null"#;
+            check(protocol, stream, good.replace(key, nested), None).await;
+        }
+    }
+    let delta =
+        r#"{"type":"message_delta","usage":{"output_tokens":null},"error":{},"error":null}"#;
+    check(
+        "anthropic",
+        true,
+        format!("data: {delta}\n\ndata: {{\"type\":\"message_stop\"}}\n\n"),
+        Some(""),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stream_errors_override_normal_termination() {
+    let error = "event: error\ndata: {\"message\":\"upstream failed\"}\n\n";
+    for protocol in ["openai", "anthropic"] {
+        let good = upstream(protocol == "anthropic", true, &Value::Null);
+        let end = good.find("Hel").unwrap();
+        let (prefix, tail) = good.split_at(end + good[end..].find("\n\n").unwrap() + 2);
+        check(protocol, true, error.into(), Some("")).await;
+        check(protocol, true, format!("{prefix}{error}"), Some("Hel")).await;
+        for frame in [
+            error,
+            "data: [{\"error\":{\"type\":\"server_error\",\"message\":\"array boom\"}}]\n\n",
+        ] {
+            check(
+                protocol,
+                true,
+                format!("{prefix}{frame}{tail}"),
+                Some("Hel"),
+            )
+            .await;
+        }
+        if protocol == "openai" {
+            check(protocol, true, prefix.into(), Some("Hel")).await;
+            check(protocol, true, good.replace("data: [DONE]\n\n", ""), None).await;
         }
     }
 }
