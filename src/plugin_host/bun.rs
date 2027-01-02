@@ -135,12 +135,20 @@ pub(super) fn path_candidates(path: &OsStr) -> impl Iterator<Item = Candidate> +
         })
 }
 
+#[derive(Debug)]
+struct Unavailable {
+    detail: String,
+    // Only normalized versions may leave the local runtime diagnostic.
+    hint: String,
+}
+
 async fn select(
     path: &OsStr,
     managed: impl FnOnce() -> Candidate,
     fallback: impl FnOnce() -> Vec<Candidate>,
-) -> Result<Runtime, String> {
+) -> Result<Runtime, Unavailable> {
     let mut reasons = Vec::new();
+    let mut hint = None;
     let mut seen = std::collections::HashSet::new();
     let paths = path_candidates(path);
     for (source, candidate) in paths
@@ -184,15 +192,22 @@ async fn select(
             "{}: Bun {reported} is too old (requires >=1.5.0)",
             path.display()
         ));
+        hint.get_or_insert_with(|| format!("Bun {reported} is too old (requires >=1.5.0)."));
     }
 
-    Err(format!(
-        "Bun unavailable: {}. Run magpie-rust plugin host setup-bun or put a trusted Bun >=1.5.0 on PATH.",
-        reasons.join("; ")
-    ))
+    let reason = hint.unwrap_or_else(|| super::worker::NO_BUN.to_owned());
+    Err(Unavailable {
+        hint: format!(
+            "{reason} Run magpie-rust plugin host setup-bun or put a trusted Bun >=1.5.0 on PATH."
+        ),
+        detail: format!(
+            "Bun unavailable: {}. Run magpie-rust plugin host setup-bun or put a trusted Bun >=1.5.0 on PATH.",
+            reasons.join("; ")
+        ),
+    })
 }
 
-async fn resolve() -> Result<Runtime, String> {
+async fn resolve() -> Result<Runtime, Unavailable> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     select(&path, super::bun_setup::managed, || {
         super::worker::standard_candidates(&path)
@@ -200,10 +215,14 @@ async fn resolve() -> Result<Runtime, String> {
     .await
 }
 
+pub(super) async fn bun_issue() -> Option<String> {
+    resolve().await.err().map(|failure| failure.hint)
+}
+
 pub(super) async fn runtime() -> super::Result<PathBuf> {
     let found = resolve().await;
     found.map(|runtime| runtime.path).map_err(|reason| {
-        let _ = FAILURE.try_with(|slot| slot.replace(Some(reason)));
+        let _ = FAILURE.try_with(|slot| slot.replace(Some(reason.detail)));
         super::worker::NO_BUN
     })
 }
@@ -235,7 +254,7 @@ pub(super) async fn report() -> Value {
         Ok(runtime) => json!({"available":true,"version":runtime.version,"platform":platform,
             "source":runtime.source,"compatible":true,"hint":Value::Null}),
         Err(hint) => json!({"available":false,"version":Value::Null,"platform":platform,
-            "source":Value::Null,"compatible":false,"hint":hint}),
+            "source":Value::Null,"compatible":false,"hint":hint.detail}),
     }
 }
 
@@ -331,7 +350,7 @@ mod tests {
             "relative",
             "setup-bun",
         ] {
-            assert!(reason.contains(detail), "{reason}");
+            assert!(reason.detail.contains(detail), "{reason:?}");
         }
     }
 

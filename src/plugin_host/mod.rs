@@ -610,25 +610,25 @@ const UNKNOWN_PLUGIN: &str = "unknown local plugin, inspect and trust it first";
 const DISABLED_PLUGIN: &str = "local plugin disabled, use plugin host enable";
 
 /// Recheck local prerequisites after a host failure. Never forward child output.
-pub(super) async fn mcp_start_issue(name: &str) -> Option<(&'static str, &'static str)> {
+pub(super) async fn mcp_start_issue(name: &str) -> Option<(&'static str, String)> {
     match registration(name) {
         Err(UNKNOWN_PLUGIN) => Some((
             "plugin_unregistered",
-            "Review the plugin, then use plugin host inspect, trust and enable.",
+            "Review the plugin, then use plugin host inspect, trust and enable.".to_owned(),
         )),
         Err(DISABLED_PLUGIN) => Some((
             "plugin_disabled",
-            "Review the approval, then use plugin host enable --name NAME.",
+            "Review the approval, then use plugin host enable --name NAME.".to_owned(),
         )),
         Err(STRATEGIES_ONLY) => Some((
             "plugin_strategies_only",
-            "This approval only runs strategy cases with plugin host check-middleware.",
+            "This approval only runs strategy cases with plugin host check-middleware.".to_owned(),
         )),
         Ok(entry) if entry.approval.check(None).is_err() => Some((
             "plugin_changed",
-            "Check the source with plugin host inspect, review the new digest, then trust and enable it.",
+            "Check the source with plugin host inspect, review the new digest, then trust and enable it.".to_owned(),
         )),
-        Ok(_) => worker::bun_issue()
+        Ok(_) => bun::bun_issue()
             .await
             .map(|hint| ("bun_unavailable", hint)),
         _ => None,

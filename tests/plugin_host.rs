@@ -938,6 +938,29 @@ fn bun_resolution_prefers_path_and_ignores_untrusted_sources() {
         assert!(!decoy_marker.exists());
     }
 
+    let old_dir = root.join("old-runtime");
+    fs::create_dir(&old_dir).unwrap();
+    let old = old_dir.join("bun");
+    fs::write(&old, "#!/bin/sh\necho 1.4.5\n").unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
+    let out = Command::new(bin)
+        .env_clear()
+        .env("HOME", &fake_env_home)
+        .env("MAGPIE_RUST_CONFIG", &cfg)
+        .env("PATH", &old_dir)
+        .args(["mcp", "doctor", "--probe", "math", "--json"])
+        .output()
+        .unwrap();
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows[0]["detail"], "bun_unavailable");
+    let hint = rows[0]["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("Bun 1.4.5 is too old (requires >=1.5.0)"),
+        "{hint}"
+    );
+    assert!(hint.contains("magpie-rust plugin host setup-bun"));
+    assert!(!hint.contains(root.to_str().unwrap()));
+
     // 2. macOS GUI LaunchServices PATH must never execute decoys from cwd, --home, temp HOME, or plugin dir.
     let gui_probe = Command::new(bin)
         .env_clear()
@@ -958,9 +981,11 @@ fn bun_resolution_prefers_path_and_ignores_untrusted_sources() {
         assert!(hint.contains("PATH"));
         #[cfg(target_os = "macos")]
         {
-            assert!(hint.contains("~/.bun/bin/bun"));
-            assert!(hint.contains("/opt/homebrew/bin/bun"));
-            assert!(hint.contains("/usr/local/bin/bun"));
+            if !hint.contains("too old") {
+                assert!(hint.contains("~/.bun/bin/bun"));
+                assert!(hint.contains("/opt/homebrew/bin/bun"));
+                assert!(hint.contains("/usr/local/bin/bun"));
+            }
         }
     }
 
