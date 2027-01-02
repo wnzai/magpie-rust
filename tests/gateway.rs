@@ -1494,6 +1494,41 @@ async fn bridge_maps_tools_usage_stream_and_errors() {
     task.abort();
 }
 
+async fn assert_gate_blocked(http: &reqwest::Client, gateway: &Gateway, state: &str) {
+    for (path, body) in [
+        (
+            "/v1/messages?beta=true",
+            json!({"model":"claude","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model":"gpt","messages":[{"role":"user","content":"hello"}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model":"gpt","input":"hello","stream":true}),
+        ),
+    ] {
+        let response = http
+            .post(gateway.url(path))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(response.headers()["x-should-retry"], "false");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "api_error");
+        assert_eq!(body["error"]["code"], "gateway_blocked", "{path}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(state) && message.contains("Resume"),
+            "{path}: {message}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn private_gate_pauses_trips_and_recovers() {
     let dir = tempfile::tempdir().unwrap();
@@ -1506,6 +1541,9 @@ async fn private_gate_pauses_trips_and_recovers() {
         std::fs::write(&gate, format!("{mode} {epoch}")).unwrap();
         sleep(Duration::from_millis(250)).await;
         assert_eq!(request().await.unwrap().status(), code);
+        if mode == "paused" {
+            assert_gate_blocked(&http, &gateway, "paused").await;
+        }
     }
     let mut stream = http.get(gateway.url("/live")).send().await.unwrap();
     assert!(stream.chunk().await.unwrap().is_some());
@@ -1517,6 +1555,7 @@ async fn private_gate_pauses_trips_and_recovers() {
             .is_err()
     );
     assert_eq!(request().await.unwrap().status(), 503);
+    assert_gate_blocked(&http, &gateway, "tripped").await;
     std::fs::write(&gate, "active 1").unwrap();
     sleep(Duration::from_millis(250)).await;
     assert_eq!(request().await.unwrap().status(), 200);
