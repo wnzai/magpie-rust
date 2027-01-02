@@ -741,6 +741,7 @@ struct Gateway {
     rate_limits: Arc<observability::RateLimitStore>,
     cooldowns: Arc<observability::CooldownStore>,
     slow: Arc<slow::Store>,
+    classifier_failures: ClassifierFailures,
     health: status::Health,
     history: Mutex<routes::History>,
     registry: Arc<registry::RegistryStore>,
@@ -1268,6 +1269,7 @@ async fn serve(
         guard,
         gate: config.control_dir.as_deref().map(gate::watch),
         health: Default::default(),
+        classifier_failures: Default::default(),
         privacy: Arc::new(privacy::PrivacyVault::with_literals(std::mem::take(
             &mut config.privacy_literals,
         ))),
@@ -4730,14 +4732,108 @@ fn routing_token_estimate(value: Option<&Value>, raw: &[u8]) -> u64 {
         .unwrap_or_else(|| text_tokens(&String::from_utf8_lossy(raw)))
 }
 
+/// Why the intent classifier gave no label. Each reason is a fixed word:
+/// the log and `/api/status` never carry the key, the prompt or the reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClassifierFailure {
+    /// `group.classifier` names no usable provider (missing, disabled, a
+    /// group, not imported) or the provider's base URL is invalid.
+    Unavailable,
+    Timeout,
+    Connect,
+    Request,
+    /// The classifier answered with an HTTP error status.
+    Status(u16),
+    ReplyTooLarge,
+    /// The reply was not JSON or carried no label text.
+    ReplyUnreadable,
+    /// The reply's text is none of the group's intents.
+    UnknownLabel,
+}
+
+impl ClassifierFailure {
+    fn reason(self) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow::{Borrowed, Owned};
+        match self {
+            Self::Unavailable => Borrowed("classifier_unavailable"),
+            Self::Timeout => Borrowed("timeout"),
+            Self::Connect => Borrowed("connect_failed"),
+            Self::Request => Borrowed("request_failed"),
+            Self::Status(code) => Owned(format!("http_{code}")),
+            Self::ReplyTooLarge => Borrowed("reply_too_large"),
+            Self::ReplyUnreadable => Borrowed("reply_unreadable"),
+            Self::UnknownLabel => Borrowed("unknown_label"),
+        }
+    }
+
+    fn of_send(err: &reqwest::Error) -> Self {
+        if err.is_timeout() {
+            Self::Timeout
+        } else if err.is_connect() {
+            Self::Connect
+        } else {
+            Self::Request
+        }
+    }
+}
+
+/// Classifier failures since start: a count and the latest one, shown in
+/// `/api/status`, so a fallback to declaration order is not mistaken for
+/// ordinary routing.
+#[derive(Default)]
+struct ClassifierFailures {
+    inner: std::sync::Mutex<(u64, Option<Value>)>,
+}
+
+impl ClassifierFailures {
+    /// Logs one failure as a warn event and keeps it as the latest. Names the
+    /// group, the classifier spec and the first member the request falls back
+    /// to; never the key, the prompt or the classifier's reply.
+    fn record(
+        &self,
+        reg: &registry::Registry,
+        group: &str,
+        failure: ClassifierFailure,
+        route: &str,
+        fallback: Option<&str>,
+    ) {
+        let classifier = reg.groups.get(group).and_then(|g| g.classifier.clone());
+        let event = json!({
+            "event": "intent_classifier_failed",
+            "level": "warn",
+            "time_unix_ms": share::now_unix_ms(),
+            "group": group,
+            "classifier": classifier,
+            "reason": failure.reason(),
+            "route": route,
+            "fallback": fallback,
+            "detail": "no intent label; routing falls back to declaration order",
+        });
+        paths::write_stderr_json(&event);
+        let mut inner = self.inner.lock().expect("classifier failures poisoned");
+        inner.0 += 1;
+        inner.1 = Some(event);
+    }
+
+    fn snapshot(&self) -> Value {
+        let inner = self.inner.lock().expect("classifier failures poisoned");
+        json!({"count": inner.0, "last": inner.1})
+    }
+}
+
+/// Asks the group's classifier for the current turn's intent. `Ok(None)`:
+/// the group has no intent rules or no classifier, so nothing was asked.
 async fn classify_group_intent(
     client: &reqwest::Client,
     reg: &registry::Registry,
     group_name: &str,
     text: &str,
     privacy: Option<&privacy::PrivacyVault>,
-) -> Option<String> {
-    let group = reg.groups.get(group_name)?;
+) -> Result<Option<String>, ClassifierFailure> {
+    use ClassifierFailure as F;
+    let Some(group) = reg.groups.get(group_name) else {
+        return Ok(None);
+    };
     let labels: Vec<&str> = group
         .rules
         .iter()
@@ -4745,16 +4841,22 @@ async fn classify_group_intent(
         .filter(|s| !s.trim().is_empty())
         .collect();
     if labels.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let classifier = group.classifier.as_deref()?;
-    let (provider_name, model) = classifier.split_once('/')?;
+    let Some(classifier) = group.classifier.as_deref() else {
+        return Ok(None);
+    };
+    let (provider_name, model) = classifier.split_once('/').ok_or(F::Unavailable)?;
     if provider_name == "group" || provider_name == group_name {
-        return None;
+        return Err(F::Unavailable);
     }
-    let provider = reg.providers.get(provider_name)?.clone();
+    let provider = reg
+        .providers
+        .get(provider_name)
+        .ok_or(F::Unavailable)?
+        .clone();
     if !provider.enabled || !reg.permits_imported(provider_name, model) {
-        return None;
+        return Err(F::Unavailable);
     }
     let path = match provider.protocol {
         registry::Protocol::Anthropic => "/v1/messages",
@@ -4764,7 +4866,7 @@ async fn classify_group_intent(
     // Join as every other request does: `Url::join` would drop the base's
     // last path segment (`https://host/api` became `https://host/v1/...`)
     // and keep `/v1` under a versioned base such as `/api/paas/v4`.
-    let base = upstream_url(&provider.base_url).ok()?;
+    let base = upstream_url(&provider.base_url).map_err(|_| F::Unavailable)?;
     let url = registry::join_upstream_url(&base, path);
     let safe_text: std::borrow::Cow<'_, str> = match privacy {
         Some(vault) if !provider.privacy.skips_redaction() => {
@@ -4791,7 +4893,7 @@ async fn classify_group_intent(
         .post(url)
         .timeout(CLASSIFIER_TIMEOUT)
         .header("content-type", "application/json")
-        .body(serde_json::to_vec(&payload).ok()?);
+        .body(serde_json::to_vec(&payload).map_err(|_| F::Request)?);
     if provider.protocol == registry::Protocol::Anthropic {
         req = req.header("anthropic-version", "2023-06-01");
     }
@@ -4802,24 +4904,22 @@ async fn classify_group_intent(
             req.bearer_auth(key)
         };
     }
-    let bytes = req
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .bytes()
-        .await
-        .ok()?;
-    if bytes.len() > 32 * 1024 {
-        return None;
+    let response = req.send().await.map_err(|e| F::of_send(&e))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(F::Status(status.as_u16()));
     }
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    let raw = classifier_reply_text(&value)?;
+    let bytes = response.bytes().await.map_err(|e| F::of_send(&e))?;
+    if bytes.len() > 32 * 1024 {
+        return Err(F::ReplyTooLarge);
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| F::ReplyUnreadable)?;
+    let raw = classifier_reply_text(&value).ok_or(F::ReplyUnreadable)?;
     labels
         .into_iter()
         .find(|label| raw == *label)
-        .map(str::to_owned)
+        .map(|label| Some(label.to_owned()))
+        .ok_or(F::UnknownLabel)
 }
 
 const CLASSIFIER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -5967,17 +6067,23 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             } else {
                 None
             };
+            let mut classifier_failed: Option<(String, ClassifierFailure)> = None;
             let automatic_intent = match automatic_intent {
-                Some((name, text)) => {
-                    classify_group_intent(
-                        &state.client,
-                        &reg_snap,
-                        &name,
-                        &text,
-                        privacy_on.then_some(state.privacy.as_ref()),
-                    )
-                    .await
-                }
+                Some((name, text)) => match classify_group_intent(
+                    &state.client,
+                    &reg_snap,
+                    &name,
+                    &text,
+                    privacy_on.then_some(state.privacy.as_ref()),
+                )
+                .await
+                {
+                    Ok(intent) => intent,
+                    Err(failure) => {
+                        classifier_failed = Some((name, failure));
+                        None
+                    }
+                },
                 None => None,
             };
             let effort_hint = headers
@@ -6006,6 +6112,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     return failure(REJECTED, reason, 0, 0, "routes");
                 }
                 Ok(Some(mut plan)) => {
+                    if let Some((group, failure)) = classifier_failed.take() {
+                        let preview = registry::RouteCursor::new(plan.clone());
+                        let fallback = preview.order(&state.registry).first().map(|&leaf| {
+                            let c = &preview.leaves()[leaf];
+                            format!("{}/{}", c.provider.name, c.model)
+                        });
+                        state.classifier_failures.record(
+                            &reg_snap,
+                            &group,
+                            failure,
+                            public_path(route),
+                            fallback.as_deref(),
+                        );
+                    }
                     if route == "/v1/messages"
                         && bound_agent_route.is_some_and(|bound| bound == &spec)
                         && let Some(model) = request_model.as_deref()

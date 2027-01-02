@@ -1258,3 +1258,169 @@ async fn cooldown_rejections_do_not_count_as_duplicates() {
         );
     }
 }
+
+/// A classifier that fails (HTTP 503, past its deadline, or an unreadable
+/// reply) still falls back to declaration order, and every failure is
+/// visible: a warn event on stderr and a count plus the latest reason in
+/// `/api/status`. Neither carries the classifier key or the user's text.
+#[tokio::test]
+async fn classifier_failures_are_logged_and_shown_in_status() {
+    let home = TempDir::new().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let a = recording_upstream("a", Arc::clone(&log)).await;
+    let b = recording_upstream("b", Arc::clone(&log)).await;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let clf_addr = listener.local_addr().unwrap();
+    // Which failure the classifier plays: 0 = 503, 1 = slow, 2 = garbage,
+    // 3 = a well-formed Chat reply naming no known intent.
+    let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clf_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (m, h) = (Arc::clone(&mode), Arc::clone(&clf_hits));
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (m, h) = (Arc::clone(&m), Arc::clone(&h));
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if !buf[..n].starts_with(b"POST ") {
+                    return;
+                }
+                h.fetch_add(1, Ordering::SeqCst);
+                let reply = match m.load(Ordering::SeqCst) {
+                    0 => "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_owned(),
+                    1 => {
+                        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                        return;
+                    }
+                    2 => "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 9\r\nconnection: close\r\n\r\nnot json!".to_owned(),
+                    _ => {
+                        let body = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"mystery"},"finish_reason":"stop"}]}"#;
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                    }
+                };
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    let dir = home.path().join(".config/magpie-rust");
+    fs::create_dir_all(&dir).unwrap();
+    let member = |name: &str, url: SocketAddr| serde_json::json!({"name":name,"protocol":"anthropic","base_url":format!("http://{url}"),"api_key":format!("synthetic-{name}"),"models":["m"]});
+    let config = serde_json::json!({"schema_version":1,
+        "providers":{"a":member("a",a.addr),"b":member("b",b.addr),
+            "clf":{"name":"clf","protocol":"openai","base_url":format!("http://{clf_addr}"),"api_key":"synthetic-clf-secret","models":["m"]}},
+        "groups":{"g":{"name":"g","strategy":"failover","classifier":"clf/m",
+            "rules":[{"use":"b/m","intent":"special"}],
+            "targets":[{"provider":"a","model":"m"},{"provider":"b","model":"m"}]}},
+        "agent_routes":{}});
+    fs::write(
+        dir.join("magpie.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let mut child = clean(home.path())
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--duplicate-window-ms",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let first = rx.recv().unwrap();
+    let addr = serde_json::from_str::<serde_json::Value>(&first).unwrap()["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut lines = Vec::new();
+    let drain = |lines: &mut Vec<String>| {
+        while let Ok(line) = rx.recv_timeout(std::time::Duration::from_millis(300)) {
+            lines.push(line);
+        }
+    };
+    for (i, expect) in ["http_503", "timeout", "reply_unreadable"]
+        .iter()
+        .enumerate()
+    {
+        mode.store(i, Ordering::SeqCst);
+        let text = format!("PRIVATE-USER-TEXT-{i} rid:f{i}");
+        let status = client
+            .post(format!("http://{addr}/v1/messages"))
+            .json(&classify_body("/v1/messages", "g", &text, false))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, 200, "{expect}");
+        assert_eq!(
+            clf_hits.load(Ordering::SeqCst),
+            i + 1,
+            "{expect}: one classifier call"
+        );
+        assert_eq!(
+            log.lock().unwrap().len(),
+            i + 1,
+            "{expect}: one member call"
+        );
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .last()
+                .map(|(_, n)| n.clone())
+                .as_deref(),
+            Some("a"),
+            "{expect}: falls back to declaration order"
+        );
+        drain(&mut lines);
+        let events: Vec<serde_json::Value> = lines
+            .iter()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter(|v: &serde_json::Value| v["event"] == "intent_classifier_failed")
+            .collect();
+        assert_eq!(events.len(), i + 1, "{expect}: {lines:?}");
+        let event = events.last().unwrap();
+        assert_eq!(event["level"], "warn");
+        assert_eq!(event["group"], "g");
+        assert_eq!(event["classifier"], "clf/m");
+        assert_eq!(event["reason"], *expect);
+        assert_eq!(event["fallback"], "a/m");
+        let st: serde_json::Value = client
+            .get(format!("http://{addr}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st["classifier_failures"]["count"], i as u64 + 1, "{expect}");
+        assert_eq!(st["classifier_failures"]["last"]["reason"], *expect);
+        assert_eq!(st["classifier_failures"]["last"]["fallback"], "a/m");
+        let shown = format!("{st} {lines:?}");
+        assert!(
+            !shown.contains("synthetic-clf-secret"),
+            "{expect}: key leaked"
+        );
+        assert!(
+            !shown.contains("PRIVATE-USER-TEXT"),
+            "{expect}: user text leaked"
+        );
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(log.lock().unwrap().iter().all(|(_, n)| n == "a"));
+}
