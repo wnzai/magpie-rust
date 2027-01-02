@@ -30,7 +30,7 @@ Das Abo zuerst, den API-Schlüssel als Reserve. Bei einem Limit kann Magpie-Rust
 
 [![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=24292f)](LICENSE)
 
-**[▶ 429 simulieren](https://wnzai.github.io/magpie-rust/?lang=de#live-demo)** · **[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=de)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-android-v0.14.22-vc69-release.apk)**
+**[▶ 429 simulieren](https://wnzai.github.io/magpie-rust/?lang=de#live-demo)** · **[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=de)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-android-v0.14.23-vc70-release.apk)**
 
 **[MCP mit Calc testen](docs/calc-quickstart.md) · [Erster Start und Warnungen](docs/first-run.md)**
 
@@ -42,7 +42,7 @@ brew trust wnzai/tap &&
 ```
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.22/scripts/install.sh | sh -s -- v0.14.22
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.23/scripts/install.sh | sh -s -- v0.14.23
 ```
 
 ```sh
@@ -191,7 +191,7 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
 Lade unter Windows x64 die CLI als ZIP oder die Desktop-App als MSI herunter und prüfe vor der Installation die Prüfsumme.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.22/scripts/install.sh | sh -s -- v0.14.22
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.23/scripts/install.sh | sh -s -- v0.14.23
 ```
 
 ```sh
@@ -213,25 +213,25 @@ macOS arm64 / x86_64 · Linux x86_64. Das Skript prüft die `.sha256` und instal
 
 </details>
 
-[Versionshinweise](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.22) · [Offene Issues](https://github.com/wnzai/magpie-rust/issues) · [Offene PRs](https://github.com/wnzai/magpie-rust/pulls) · [Mitwirken](CONTRIBUTING.md) · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
+[Versionshinweise](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.23) · [Offene Issues](https://github.com/wnzai/magpie-rust/issues) · [Offene PRs](https://github.com/wnzai/magpie-rust/pulls) · [Mitwirken](CONTRIBUTING.md) · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 ### 🤖 Oder lass deinen KI-Agenten ran
 
 > Installiere magpie-rust von github.com/wnzai/magpie-rust (per `brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` oder verifiziertem Skript), füge meine Provider mit `magpie-rust provider add` hinzu, lege eine Failover-Gruppe an, weise meinen Agenten mit `magpie-rust claude group/<name>` zu, starte `magpie-rust up` und `magpie-rust doctor` und zeige `magpie-rust quota`, ohne eine kostenpflichtige Anfrage zu senden.
 
-### Downloads (v0.14.22)
+### Downloads (v0.14.23)
 
 | macOS | Windows | Linux | Android-Not-Aus |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-android-v0.14.22-vc69-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-android-v0.14.22-vc69-release.apk.sha256) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-linux-x86_64.tar.gz) · [CLI ARM64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/magpie-rust-linux-arm64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.22/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-android-v0.14.23-vc70-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-android-v0.14.23-vc70-release.apk.sha256) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-linux-x86_64.tar.gz) · [CLI ARM64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/magpie-rust-linux-arm64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.23/SHA256SUMS.txt) |
 
 > [!IMPORTANT]
 > **Desktop unter macOS** · Vergleiche unter macOS zuerst den SHA-256-Wert des DMG mit `SHA256SUMS.txt` derselben Version. Das DMG ist unsigniert. Führe nach dem Einbinden `codesign --verify --deep --strict` für die enthaltene `.app` aus. Die App und ihre beiden ausführbaren Dateien tragen nur Ad-hoc-Signaturen. Eine Apple Developer ID-Signatur und eine Notarisierung durch Apple fehlen. Die Signaturen belegen weder die Identität des Entwicklers noch garantieren sie die Freigabe durch Gatekeeper.
 >
 > Das Skript prüft das DMG vor dem Einbinden anhand von `SHA256SUMS.txt` und behält deine Konfiguration bei. Siehe [Prüfung unter macOS](docs/deployment.md#macos-desktop-dmg).
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.22/scripts/install.sh | sh -s -- --desktop v0.14.22
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.23/scripts/install.sh | sh -s -- --desktop v0.14.23
 > ```
 
 > [!TIP]
@@ -286,11 +286,11 @@ Verbindungsfehler, 429 oder ausdrücklich erschöpftes Kontingent (402/422) kön
 Linux x86_64 · macOS arm64 — Das Skript prüft die neueste Version anhand von .sha256 und installiert sie in ~/.local/bin.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.22/scripts/install.sh | sh -s -- v0.14.22
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.23/scripts/install.sh | sh -s -- v0.14.23
 magpie-rust --version
 ```
 
-Füge bei Bedarf `~/.local/bin` mit der angezeigten Zeile `export PATH=...` hinzu. Für eine feste Version nutze `... | sh -s -- v0.14.22`
+Füge bei Bedarf `~/.local/bin` mit der angezeigten Zeile `export PATH=...` hinzu. Für eine feste Version nutze `... | sh -s -- v0.14.23`
 
 Windows x86_64 — Lade ZIP und .sha256 herunter und prüfe die Datei mit Get-FileHash. [Bereitstellung](docs/deployment.md#install-a-github-release)
 
@@ -426,7 +426,7 @@ Magpie-Rust trennt drei Ausführungsmodi sauber und aktiviert Erweiterungen nur 
 
 <sub>Magpie-Rust Desktop v0.12.3, echte Oberfläche mit Mock-Statusdaten (kein kostenpflichtiger Live-Lauf): reversible Client-Anbindung, Failover-Verlauf, Aufgabenbudgets und lokal blockierte Anfragen.</sub>
 
-[Magpie-Rust Desktop v0.14.22](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.22) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
+[Magpie-Rust Desktop v0.14.23](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.23) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
 Siehe [Prüfung unter macOS](docs/deployment.md#macos-desktop-dmg). Die Windows-Installationspakete sind nicht signiert. SmartScreen kann Warnungen anzeigen.
 

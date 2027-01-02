@@ -16,9 +16,9 @@ INDEX_HTML = SITE_DIR / "index.html"
 LANGUAGES_JS = SITE_DIR / "languages.js"
 
 LANGS = ("en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr")
-SITE_RELEASE_VERSION = "0.14.22"
+SITE_RELEASE_VERSION = "0.14.23"
 SITE_RELEASE_TAG = f"v{SITE_RELEASE_VERSION}"
-SITE_ANDROID_VC = "69"
+SITE_ANDROID_VC = "70"
 SITE_ANDROID_APK = f"magpie-rust-android-{SITE_RELEASE_TAG}-vc{SITE_ANDROID_VC}-release.apk"
 
 
@@ -492,10 +492,10 @@ class SiteRegressionTests(unittest.TestCase):
     def test_language_and_os_switches_refresh_release_card_and_badge(self) -> None:
         self.assertIn("renderOsSelection();", self.js)
         self.assertIn("renderMcpQuickStart();", self.js)
-        self.assertIn("badge.textContent = `${label} · v0.14.22`;", self.js)
+        self.assertIn("badge.textContent = `${label} · v0.14.23`;", self.js)
         bodies = [self.translations[lang]["chg0130Body"] for lang in LANGS]
         for body in bodies:
-            self.assertIn("0.14.22", body)
+            self.assertIn("0.14.23", body)
             self.assertNotIn("Nested routing and optional intent classification", body)
         self.assertEqual(len(set(bodies)), len(bodies), "release card body must remain translated per language")
 
