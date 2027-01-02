@@ -121,7 +121,7 @@ Conecta seis clientes MCP sin Bun. Instala Bun por separado para ejecutar herram
 
 </details>
 
-Pasos de actualización, verificación de registro y reversión: [notas de v0.14.21](docs/releases/v0.14.21.md).
+Pasos de actualización, verificación de registro y reversión: [notas de v0.14.22](docs/releases/v0.14.22.md).
 
 Tras actualizar, status, doctor y up avisan si sigue activa una versión anterior. Reiníciala con `magpie-rust down && magpie-rust up`. En Homebrew 7 ejecuta `brew trust wnzai/tap` antes de instalar.
 
@@ -575,7 +575,7 @@ Claude Code, Codex y OpenCode interpretan `429` como una limitación temporal de
 
 | Documento | Contenido |
 | --- | --- |
-| [Notas de la versión (`v0.14.21`)](docs/releases/v0.14.21.md) | Enrutador/Hub MCP nativo, `--on-demand`/`pin`/`probe`, `mcp-client` + OpenWork, Desktop Extensions, host Bun opcional, verificación de uso y reversión |
+| [Notas de la versión (`v0.14.22`)](docs/releases/v0.14.22.md) | Enrutador/Hub MCP nativo, `--on-demand`/`pin`/`probe`, `mcp-client` + OpenWork, Desktop Extensions, host Bun opcional, verificación de uso y reversión |
 | [Registro de cambios (`CHANGELOG`)](CHANGELOG.md) | Historial completo versión por versión |
 | [Guía de migración](docs/migration.md) | Modos de ejecución, comparación (`v0.14.11` vs `yetone/magpie v0.1.7847`), pruebas locales, reversión y tamaño de la CLI |
 | [Enrutamiento MCP y Hub](docs/mcp.md) | Enrutador stdio, políticas por cliente, `--probe`, `pin`, [Hub loopback](docs/mcp-hub.md) y [descubrimiento bajo demanda](docs/mcp-on-demand.md) |

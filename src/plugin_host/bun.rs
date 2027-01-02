@@ -34,7 +34,7 @@ async fn version(path: &std::path::Path) -> Option<String> {
         command.env("SystemRoot", root);
     }
     let mut child = command.spawn().ok()?;
-    let Ok(tree) = super::worker::ProcessTree::after_spawn(&child) else {
+    let Ok(tree) = crate::process_tree::ProcessTree::after_spawn(&child) else {
         let _ = child.kill().await;
         return None;
     };

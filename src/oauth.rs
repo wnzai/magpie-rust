@@ -1451,7 +1451,6 @@ impl Drop for InFlightGuard<'_> {
 }
 
 struct RefreshFailureBackoff {
-    sig: CredentialSig,
     error: String,
     until: Instant,
 }
@@ -1506,10 +1505,6 @@ impl OAuthManager {
         guard.insert(provider_name.to_owned(), Arc::clone(&entry));
         drop(guard);
         if replaced_external {
-            self.failure_backoff
-                .lock()
-                .expect("oauth backoff poisoned")
-                .remove(provider_name);
             let mut hmap = self.health.lock().expect("oauth health poisoned");
             if let Some(h) = hmap.get_mut(provider_name)
                 && h.last_refresh_ok == Some(false)
@@ -1744,18 +1739,13 @@ impl OAuthManager {
         loop {
             let current = self.current_entry(provider_name, fallback_cfg);
             let now_s = now_unix_s();
-            if !force {
-                if Self::is_entry_usable_for(&current, failed_access_token, now_s) {
-                    return Ok(current);
-                }
-                if let Some(cached_err) =
-                    self.active_refresh_backoff(provider_name, &current.config)
-                {
-                    return Err(cached_err);
-                }
+            if !force && Self::is_entry_usable_for(&current, failed_access_token, now_s) {
+                return Ok(current);
             }
-
             let owner = current.config.refresh_owner(provider_name);
+            if !force && let Some(err) = self.active_refresh_backoff(&owner) {
+                return Err(err);
+            }
             // Atomically either join an existing singleflight refresh or register as leader.
             enum Role {
                 Join(tokio::sync::watch::Receiver<Option<RefreshOutcome>>),
@@ -1776,10 +1766,7 @@ impl OAuthManager {
                     // A rotation may have changed the owner while we waited.
                     continue;
                 }
-                if !force
-                    && let Some(cached_err) =
-                        self.active_refresh_backoff(provider_name, &latest.config)
-                {
+                if !force && let Some(cached_err) = self.active_refresh_backoff(&owner) {
                     return Err(cached_err);
                 }
                 if let Some(existing) = map.get(&owner) {
@@ -1903,7 +1890,7 @@ impl OAuthManager {
                             self.failure_backoff
                                 .lock()
                                 .expect("oauth backoff poisoned")
-                                .remove(provider_name);
+                                .remove(&owner);
                             let mut persisted = false;
                             let mut targets = aliases;
                             if let Some(path) = self.registry_path.clone() {
@@ -1947,17 +1934,20 @@ impl OAuthManager {
                             } else {
                                 TRANSIENT_REFRESH_BACKOFF
                             };
-                            self.failure_backoff
-                                .lock()
-                                .expect("oauth backoff poisoned")
-                                .insert(
-                                    provider_name.to_owned(),
+                            {
+                                let mut failures =
+                                    self.failure_backoff.lock().expect("oauth backoff poisoned");
+                                let now = Instant::now();
+                                // Rotation and re-import can retire a grant without another lookup.
+                                failures.retain(|_, record| record.until > now);
+                                failures.insert(
+                                    owner,
                                     RefreshFailureBackoff {
-                                        sig: CredentialSig::from_cfg(&latest_entry.config),
                                         error: err.clone(),
-                                        until: Instant::now() + delay,
+                                        until: now + delay,
                                     },
                                 );
+                            }
                             guard.finish();
                             let _ = tx.send(Some(Err(err.clone())));
                             return Err(err);
@@ -1968,14 +1958,11 @@ impl OAuthManager {
         }
     }
 
-    fn active_refresh_backoff(&self, provider_name: &str, cfg: &OAuthConfig) -> Option<String> {
-        let mut map = self.failure_backoff.lock().expect("oauth backoff poisoned");
-        let entry = map.get(provider_name)?;
-        if Instant::now() >= entry.until || !entry.sig.matches(cfg) {
-            map.remove(provider_name);
-            return None;
-        }
-        Some(entry.error.clone())
+    fn active_refresh_backoff(&self, owner: &str) -> Option<String> {
+        let map = self.failure_backoff.lock().expect("oauth backoff poisoned");
+        map.get(owner)
+            .filter(|entry| entry.until > Instant::now())
+            .map(|entry| entry.error.clone())
     }
 
     fn publish_rotation(
@@ -3173,7 +3160,7 @@ mod tests {
         mgr.failure_backoff
             .lock()
             .unwrap()
-            .get_mut("codex")
+            .get_mut(&cfg.refresh_owner("codex"))
             .unwrap()
             .until = Instant::now();
         refresh(cfg.clone(), false).await;
@@ -3777,6 +3764,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_refresh_is_shared_per_grant_across_aliases() {
+        use axum::{Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let calls = hits.clone();
+        let app = Router::new().fallback(move |Json(body): Json<Value>| {
+            calls.lock().unwrap().push(body["refresh_token"].clone());
+            async { axum::http::StatusCode::SERVICE_UNAVAILABLE }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for shared in [true, false] {
+            let manager = OAuthManager::new(None);
+            let a = expired_grant(&url, "a");
+            let mut b = expired_grant(&url, "b");
+            if shared {
+                b.refresh_token.clone_from(&a.refresh_token);
+            }
+            b.access_token = Some("other-stale".into());
+            let refresh = |i| {
+                let (name, cfg) = if i % 2 == 0 { ("a", &a) } else { ("b", &b) };
+                manager.ensure_fresh_with_timeout(&client, name, cfg, REFRESH_TIMEOUT)
+            };
+            let results = futures_util::future::join_all((0..64).map(refresh)).await;
+            for result in results {
+                assert!(matches!(result, Err(ref e) if e.contains("HTTP 503")));
+            }
+            // Both late arrivals have missed the flight, regardless of scheduling.
+            for i in 0..2 {
+                assert!(matches!(refresh(i).await, Err(ref e) if e.contains("HTTP 503")));
+            }
+            let mut calls = hits.lock().unwrap();
+            calls.sort_by_key(Value::to_string);
+            assert_eq!(
+                *calls,
+                if shared {
+                    vec![json!("rt-a")]
+                } else {
+                    vec![json!("rt-a"), json!("rt-b")]
+                }
+            );
+            calls.clear();
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn memory_only_aliases_join_one_flight_and_keep_metadata() {
         use axum::{Json, Router};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3836,6 +3871,12 @@ mod tests {
             assert_eq!(cfg.refresh_token, Some(format!("rt-{n}")));
             let disk = registry::load_from_path(&path).unwrap();
             for alias in ["alias-a", "alias-b"] {
+                // A late request using either pre-rotation snapshot must not
+                // republish the old refresh token over the committed one.
+                assert_eq!(
+                    manager.current_config(alias, &stale).refresh_token,
+                    cfg.refresh_token
+                );
                 assert!(
                     CredentialSig::from_cfg(&cfg)
                         .matches(disk.providers[alias].oauth.as_ref().unwrap())

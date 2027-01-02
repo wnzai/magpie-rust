@@ -1,4 +1,5 @@
 use super::{Approval, Result};
+use crate::process_tree::ProcessTree;
 use serde_json::Value;
 #[cfg(any(target_os = "macos", all(unix, test)))]
 use std::{
@@ -25,92 +26,6 @@ use tokio::{
 };
 
 const IO: &str = "cannot prepare local plugin worker";
-
-/// Owns the OS process-tree boundary for one Bun worker.  This is deliberately
-/// created per child so stopping a worker can never signal an unrelated PID or
-/// process group.
-pub(super) struct ProcessTree {
-    #[cfg(unix)]
-    pgid: libc::pid_t,
-    #[cfg(windows)]
-    _job: std::os::windows::io::OwnedHandle,
-}
-
-impl ProcessTree {
-    #[cfg(unix)]
-    pub(super) fn terminate(&self) {
-        // SAFETY: only signal the group created for this worker.
-        unsafe {
-            libc::kill(-self.pgid, libc::SIGTERM);
-        }
-    }
-
-    #[cfg(unix)]
-    pub(super) fn after_spawn(child: &tokio::process::Child) -> Result<Self> {
-        let pid = child.id().ok_or(IO)? as libc::pid_t;
-        // A successful spawn with process_group(0) already guarantees setpgid.
-        // A second lookup can race with a short-lived child exiting.
-        Ok(Self { pgid: pid })
-    }
-
-    #[cfg(windows)]
-    pub(super) fn after_spawn(child: &tokio::process::Child) -> Result<Self> {
-        use std::os::windows::io::FromRawHandle;
-        use windows_sys::Win32::{
-            Foundation::{CloseHandle, HANDLE, TRUE},
-            System::JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                SetInformationJobObject,
-            },
-        };
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return Err(IO);
-        }
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let configured = unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                std::ptr::from_ref(&limits).cast(),
-                std::mem::size_of_val(&limits) as u32,
-            ) == TRUE
-        };
-        let assigned = configured
-            && child.raw_handle().is_some_and(|handle| unsafe {
-                AssignProcessToJobObject(job, handle as HANDLE) == TRUE
-            });
-        if !assigned {
-            unsafe { CloseHandle(job) };
-            return Err(IO);
-        }
-        let job = unsafe {
-            std::os::windows::io::OwnedHandle::from_raw_handle(
-                job as std::os::windows::io::RawHandle,
-            )
-        };
-        Ok(Self { _job: job })
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    pub(super) fn after_spawn(_child: &tokio::process::Child) -> Result<Self> {
-        Ok(Self {})
-    }
-}
-
-// Windows closes its kill-on-close job via OwnedHandle. On Unix, sweep
-// the group immediately on leader exit, cancellation or supervisor drop.
-#[cfg(unix)]
-impl Drop for ProcessTree {
-    fn drop(&mut self) {
-        // SAFETY: the spawned group leader has a verified positive PGID.
-        unsafe {
-            libc::kill(-self.pgid, libc::SIGKILL);
-        }
-    }
-}
 
 #[cfg(target_os = "macos")]
 pub(super) const NO_BUN: &str = "Bun unavailable; install Bun and put its directory on PATH, or install a user- or root-owned, non-world-writable copy at ~/.bun/bin/bun, /opt/homebrew/bin/bun, or /usr/local/bin/bun";

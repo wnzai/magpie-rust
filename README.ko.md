@@ -121,7 +121,7 @@ Bun 없이 여섯 가지 클라이언트를 MCP에 연결합니다. 검토한 �
 
 </details>
 
-업그레이드·원장 점검·다운그레이드 절차는 [v0.14.21 릴리스 노트](docs/releases/v0.14.21.md)를 참고하세요.
+업그레이드·원장 점검·다운그레이드 절차는 [v0.14.22 릴리스 노트](docs/releases/v0.14.22.md)를 참고하세요.
 
 업그레이드 후 이전 게이트웨이가 실행 중이면 status, doctor, up이 버전 불일치를 알립니다. `magpie-rust down && magpie-rust up`으로 재시작하세요. Homebrew 7에서는 설치 전에 `brew trust wnzai/tap`을 실행하세요.
 
@@ -575,7 +575,7 @@ Claude Code, Codex, OpenCode는 `429`를 업스트림 속도 제한으로 판단
 
 | 문서 | 설명 |
 | --- | --- |
-| [릴리스 노트 (`v0.14.21`)](docs/releases/v0.14.21.md) | 네이티브 MCP 라우터/Hub/온디맨드/pin/probe, `mcp-client` 및 OpenWork, 데스크톱 Extensions, 선택형 Bun 호스트, 원장 점검 및 업그레이드/롤백 절차 |
+| [릴리스 노트 (`v0.14.22`)](docs/releases/v0.14.22.md) | 네이티브 MCP 라우터/Hub/온디맨드/pin/probe, `mcp-client` 및 OpenWork, 데스크톱 Extensions, 선택형 Bun 호스트, 원장 점검 및 업그레이드/롤백 절차 |
 | [변경 기록 (CHANGELOG)](CHANGELOG.md) | 버전별 전체 변경 이력 |
 | [마이그레이션 및 검증 가이드](docs/migration.md) | 실행 모드, 기능 비교(`v0.14.11` vs `yetone/magpie v0.1.7847`), 로컬 테스트, 롤백 절차 및 CLI 크기 확인 |
 | [MCP 라우팅 및 Hub](docs/mcp.md) | stdio 라우터, 클라이언트별 정책, `--probe`, `pin`, [루프백 Hub](docs/mcp-hub.md), [온디맨드 검색](docs/mcp-on-demand.md) |

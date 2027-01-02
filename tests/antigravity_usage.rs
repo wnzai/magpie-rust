@@ -14,8 +14,11 @@ fn fixture(_mode: &str) -> (TempDir, std::path::PathBuf) {
         r#"#!/bin/sh
 case "$AGY_MODE" in
   valid) printf '%s' '{"command":{"name":"usage","data":{"groups":[]}}}' ;;
-  large) dd if=/dev/zero bs=65536 count=17 2>/dev/null; exec sleep 10 ;;
-  inherit) (sleep 10) & exit 0 ;;
+  large|inherit)
+    sleep 30 &
+    echo "$$ $!" > "$HOME/pids"
+    if [ "$AGY_MODE" = inherit ]; then exit 0; fi
+    dd if=/dev/zero bs=65536 count=17 2>/dev/null; exec sleep 10 ;;
   *) exit 1 ;;
 esac
 "#,
@@ -72,6 +75,26 @@ fn fake_agy_is_opt_in_and_offline_conflicts_without_changing_totals() {
     assert!(err.contains("cannot be used with") || err.contains("conflict"));
 }
 
+fn assert_reaped(root: &Path) {
+    let pids = fs::read_to_string(root.join("home/pids")).unwrap();
+    let started = Instant::now();
+    for pid in pids.split_whitespace() {
+        let pid: libc::pid_t = pid.parse().unwrap();
+        // Signal zero only checks existence. Orphans may take a moment to be reaped.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                started.elapsed().as_secs() < 2,
+                "agy process {pid} survived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+}
+
 #[test]
 fn fake_agy_large_output_and_inherited_stdout_are_bounded() {
     let (root, agy) = fixture("large");
@@ -82,6 +105,7 @@ fn fake_agy_large_output_and_inherited_stdout_are_bounded() {
         "large",
     );
     assert!(ok);
+    assert_reaped(root.path());
     assert!(out.contains("unsupported_schema"), "{out}");
     assert!(out.contains("output exceeds the supported size"), "{out}");
     assert!(out.contains("\"requests\": 0"));
@@ -94,6 +118,7 @@ fn fake_agy_large_output_and_inherited_stdout_are_bounded() {
         "inherit",
     );
     assert!(ok);
+    assert_reaped(root.path());
     assert!(out.contains("timeout"));
     assert!(started.elapsed().as_secs() < 8);
     assert!(out.contains("\"requests\": 0"));
