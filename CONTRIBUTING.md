@@ -33,6 +33,12 @@ cargo build --release --locked
 ./target/release/magpie-rust --version
 ```
 
+Cargo runs Rust test harnesses in disposable homes using Python 3. For manual
+smoke tests, run `python3 -I scripts/test_sandbox.py sh path/to/smoke.sh` so
+the shell itself and all fixture writes are isolated before the CLI starts.
+Never redirect into a client path in the calling shell. In particular, a single
+`export HOME=... CODEX_HOME="$HOME/.codex"` expands the previous HOME.
+
 After fetching dependencies you can add `--offline` to Cargo commands.
 For request-path performance changes, reproduce the
 [overhead benchmark](README.md#overhead) and report hardware, settings, and the

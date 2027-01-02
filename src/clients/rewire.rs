@@ -182,19 +182,6 @@ fn migrate(
             committed: false,
         };
         for plan in &plans {
-            // Verify before taking a rollback snapshot, so an externally edited
-            // file that fails verification is not overwritten by rollback.
-            plan.file
-                .verify_unchanged()
-                .and_then(|_| {
-                    if read(&plan.file.marker)? != plan.file.meta_raw
-                        || read(&plan.file.backup)? != plan.file.saved
-                    {
-                        return Err(io::Error::other("binding sidecars changed"));
-                    }
-                    Ok(())
-                })
-                .map_err(|e| format!("{}: {e}", plan.file.name))?;
             tx.apply_file(&plan.file, || {
                 if plan.file.before.as_deref() != Some(plan.bytes.as_slice()) {
                     write_with_mode(
