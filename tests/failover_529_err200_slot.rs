@@ -395,6 +395,90 @@ async fn slow_chunks_have_a_deadline_and_replay_the_suffix() {
 }
 
 #[tokio::test]
+async fn messages_null_counters_are_numbers_on_the_wire() {
+    let body = r#"{"type":"message","content":[],"usage":{"input_tokens":null,"output_tokens":null,"cache_creation_input_tokens":null,"cache_read_input_tokens":null,"service_tier":null}}"#;
+    let g = Gateway::start(&[A], move || reply(200, body), false).await;
+    let result: Value =
+        serde_json::from_str(&g.send("pool/gpt-4o").await.text().await.unwrap()).unwrap();
+    assert_eq!(
+        result["usage"],
+        json!({"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"service_tier":null})
+    );
+    let status = g.status().await;
+    let pool = &status["usage_ledger"]["by_provider"]["pool"];
+    assert_eq!(pool["estimated_requests"], 0);
+    assert_eq!(pool["total_tokens"], 0);
+    let wire = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":null,\"cache_creation_input_tokens\":null}}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":null,\"output_tokens\":null,\"cache_read_input_tokens\":null}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let g = Gateway::start(
+        &[A],
+        move || ([("content-type", "text/event-stream")], wire).into_response(),
+        false,
+    )
+    .await;
+    let result = g.send("pool/gpt-4o").await.text().await.unwrap();
+    let events: Vec<Value> = result
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(
+        events[0]["message"]["usage"],
+        json!({"input_tokens":12,"cache_read_input_tokens":0,"cache_creation_input_tokens":0})
+    );
+    assert_eq!(events[1]["usage"], json!({"output_tokens":0}));
+    let status = g.status().await;
+    let pool = &status["usage_ledger"]["by_provider"]["pool"];
+    assert_eq!(pool["estimated_requests"], 0);
+    assert_eq!(pool["total_tokens"], 12);
+}
+
+#[tokio::test]
+async fn bare_stream_errors_switch_only_before_output_and_only_for_member_failures() {
+    let bad = r#"{"error":{"type":"invalid_request_error","message":"invalid argument"}}"#;
+    let mid = format!("data: {{\"type\":\"ping\"}}\n\n{OVER}\n");
+    for (wire, model, switch) in [
+        (OVER.to_owned(), "group/team", true),
+        (format!("{OVER}\r\n"), "group/team", true),
+        (bad.to_owned(), "group/team", false),
+        (OVER.to_owned(), "pool/gpt-4o", false),
+        (mid, "group/team", false),
+    ] {
+        let g = Gateway::start(
+            &[A],
+            move || ([("content-type", "text/event-stream")], wire.clone()).into_response(),
+            false,
+        )
+        .await;
+        let r = g.send(model).await;
+        assert_eq!(r.status(), 200);
+        if switch {
+            assert_eq!(
+                r.headers()["x-magpie-failover-reason"],
+                "upstream_error_in_200"
+            );
+            assert_eq!(r.text().await.unwrap(), OK);
+            assert_eq!(*g.hits.keys.lock().unwrap(), [A, "backup"]);
+        } else {
+            let body = r.text().await.unwrap();
+            assert!(
+                body.contains("event: error\ndata: ") && !body.contains("upstream_stream_cut"),
+                "{body}"
+            );
+            assert_eq!(*g.hits.keys.lock().unwrap(), [A]);
+        }
+        let status = g.status().await;
+        let pool = &status["usage_ledger"]["by_provider"]["pool"];
+        assert_eq!(pool["errors"], 1);
+        assert_eq!(pool["success"], 0);
+        assert_eq!(pool["failovers"], u64::from(switch));
+    }
+}
+
+#[tokio::test]
 async fn sse_errors_after_output_never_replay_the_request() {
     let data = format!("data: {{\"type\":\"ping\"}}\n\nevent: error\ndata: {OVER}\n\n");
     let expected = data.clone();
