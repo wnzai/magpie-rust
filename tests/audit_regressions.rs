@@ -638,7 +638,7 @@ async fn defect2_failover_429_retry_after_cooldown_recovery_and_visibility() {
     let b_addr = b_listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(b_listener, b_app).await.unwrap() });
 
-    // Account C: returns 429 with huge Retry-After: 999999 (must be capped at 3600s).
+    // Account C: returns 429 with huge Retry-After: 999999 (must be capped at 600s).
     let c_hits = Arc::new(AtomicUsize::new(0));
     let c_hits_c = Arc::clone(&c_hits);
     let c_app = Router::new().route(
@@ -811,7 +811,7 @@ async fn defect2_failover_429_retry_after_cooldown_recovery_and_visibility() {
     );
     assert_eq!(b_hits.load(Ordering::SeqCst), 3);
 
-    // 3) All accounts cooling (cd-pool: acct-c Retry-After: 999999 capped to 3600, acct-d HTTP-date +3s).
+    // 3) All accounts cooling (cd-pool: acct-c Retry-After: 999999 capped to 600, acct-d HTTP-date +3s).
     let r_cd1 = client
         .post(gw.url("/v1/messages"))
         .header("anthropic-version", "2023-06-01")
@@ -882,8 +882,8 @@ async fn defect2_failover_429_retry_after_cooldown_recovery_and_visibility() {
     );
     assert!(
         cds.iter()
-            .any(|c| c["key"] == "acct-c" && c["retry_after_seconds"] == 3600),
-        "acct-c Retry-After must be capped at 3600s: {cds:?}"
+            .any(|c| c["key"] == "acct-c" && c["retry_after_seconds"] == 600),
+        "acct-c Retry-After must be capped at 600s: {cds:?}"
     );
     assert!(
         cds.iter()

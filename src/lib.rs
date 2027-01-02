@@ -432,6 +432,9 @@ struct Config {
     /// Seconds a slow member stays at the back before a probe request measures it again.
     #[arg(long, env = "MAGPIE_RUST_SLOW_MEMBER_COOLDOWN_SECS", default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86_400))]
     slow_member_cooldown_secs: u64,
+    /// Maximum upstream Retry-After in seconds for account cooldowns and client waits.
+    #[arg(long, env = "MAGPIE_RUST_RETRY_AFTER_CAP_SECS", default_value_t = observability::DEFAULT_RETRY_AFTER_CAP_SECS, value_parser = clap::value_parser!(u64).range(1..=observability::MAX_COOLDOWN_SECS))]
+    retry_after_cap_secs: u64,
 }
 
 fn parse_tps(raw: &str) -> Result<f64, String> {
@@ -1273,7 +1276,6 @@ async fn serve(
             sustain: Duration::from_secs(config.slow_member_secs),
             cooldown: Duration::from_secs(config.slow_member_cooldown_secs),
         })),
-        config,
         listen: address,
         started: Instant::now(),
         client,
@@ -1283,7 +1285,10 @@ async fn serve(
         requests: Arc::new(status::Recent::default()),
         in_flight: Arc::new(status::InFlightTracker::default()),
         rate_limits: Arc::new(observability::RateLimitStore::default()),
-        cooldowns: Arc::new(observability::CooldownStore::default()),
+        cooldowns: Arc::new(observability::CooldownStore::new(
+            config.retry_after_cap_secs,
+        )),
+        config,
         history: Mutex::default(),
         registry,
         oauth,
@@ -6243,7 +6248,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
             if ready.is_empty() {
                 let min_rem_ms = cooling.iter().map(|(_, ms)| *ms).min().unwrap_or(1_000);
-                let retry_after_secs = min_rem_ms.div_ceil(1_000).max(1);
+                let retry_after_secs = min_rem_ms
+                    .div_ceil(1_000)
+                    .clamp(1, state.cooldowns.retry_after_cap_secs);
                 // No upstream was contacted. Keep the local rejection in request
                 // history without attributing a completion or a 429 to a provider.
                 if let Some(t) = ticket {
@@ -7164,7 +7171,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         if let Some(rems) = all_rem
                             && let Some(min_ms) = rems.into_iter().min()
                         {
-                            let min_secs = min_ms.div_ceil(1_000).max(1);
+                            let min_secs = min_ms
+                                .div_ceil(1_000)
+                                .clamp(1, state.cooldowns.retry_after_cap_secs);
                             retry_after_override = Some(min_secs);
                         }
                     }
@@ -8994,8 +9003,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let body = Body::from(bytes);
             (status, headers, body)
         }
-        UpstreamOutcome::Streaming(upstream, decoding) => {
+        UpstreamOutcome::Streaming(mut upstream, decoding) => {
             let status = upstream.status();
+            if status.is_client_error() || status.is_server_error() {
+                state
+                    .cooldowns
+                    .cap_retry_headers(upstream.headers_mut(), share::now_unix_ms());
+            }
             let header_tokens = usage::Tokens::from_headers(upstream.headers());
             let media_type = response_media_type(upstream.headers());
             // ChatGPT's `/backend-api/codex/responses` always streams SSE on HTTP 200 and

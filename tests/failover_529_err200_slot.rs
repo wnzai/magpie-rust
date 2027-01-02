@@ -42,6 +42,7 @@ struct Gateway {
     base: String,
     client: reqwest::Client,
     hits: Arc<Hits>,
+    sequence: std::sync::atomic::AtomicUsize,
     _child: Child,
 }
 
@@ -182,6 +183,7 @@ impl Gateway {
             home,
             base,
             hits,
+            sequence: Default::default(),
             client: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(10))
@@ -205,7 +207,7 @@ impl Gateway {
             .json(&json!({
                 "model": model,
                 "max_tokens": 16,
-                "messages": [{"role": "user", "content": "hello"}]
+                "messages": [{"role": "user", "content": format!("hello {}",self.sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed))}]
             }))
             .send()
             .await
@@ -444,4 +446,28 @@ async fn wrapped_errors_do_not_label_the_backup_with_a_previous_slot() {
     assert!(!r.headers().contains_key("x-magpie-key-slot"));
     assert_eq!(r.text().await.unwrap(), OK);
     assert_eq!(*g.hits.keys.lock().unwrap(), [A, "also-fails", "backup"]);
+}
+
+#[tokio::test]
+async fn long_retry_after_is_bounded_on_the_wire_and_in_cooldowns() {
+    let g = Gateway::start(
+        &[A],
+        || {
+            let mut r = reply(429, OVER);
+            r.headers_mut()
+                .insert("retry-after", "3600".parse().unwrap());
+            r.headers_mut()
+                .insert("retry-after-ms", "3600000".parse().unwrap());
+            r
+        },
+        false,
+    )
+    .await;
+    let r = g.send("pool/gpt-4o").await;
+    assert_eq!(r.status(), 429);
+    assert_eq!(r.headers()["retry-after"], "600");
+    assert_eq!(r.headers()["retry-after-ms"], "600000");
+    assert_eq!(r.text().await.unwrap(), OVER);
+    assert_eq!(g.status().await["cooldowns"][0]["retry_after_seconds"], 600);
+    assert_eq!(*g.hits.keys.lock().unwrap(), [A]);
 }
