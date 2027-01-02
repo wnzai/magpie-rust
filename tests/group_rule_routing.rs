@@ -1056,3 +1056,102 @@ async fn messages_nested_group_cools_child_members_across_protocols() {
 async fn responses_nested_group_cools_child_members_across_protocols() {
     nested_cross_protocol_cooldown("/v1/responses").await;
 }
+
+/// A Chat classifier behind a base URL with a path prefix: the request keeps
+/// the prefix (`Url::join` dropped it), and a Chat-only reply is read.
+#[tokio::test]
+async fn chat_classifier_keeps_base_path_and_reads_chat_replies() {
+    let home = TempDir::new().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let a = recording_upstream("a", Arc::clone(&log)).await;
+    let b = recording_upstream("b", Arc::clone(&log)).await;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let clf_addr = listener.local_addr().unwrap();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&lines);
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let start = loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..start]).into_owned();
+                seen.lock()
+                    .unwrap()
+                    .push(head.lines().next().unwrap_or_default().to_owned());
+                let len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_owned))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while raw.len() < start + len {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let (status, payload) = if head.starts_with("POST /api/v1/chat/completions ") {
+                    ("200 OK", serde_json::json!({"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":" followup "},"finish_reason":"stop"}]}).to_string())
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    let dir = home.path().join(".config/magpie-rust");
+    fs::create_dir_all(&dir).unwrap();
+    let member = |name: &str, url: SocketAddr| serde_json::json!({"name":name,"protocol":"anthropic","base_url":format!("http://{url}"),"api_key":format!("synthetic-{name}"),"models":["m"]});
+    let config = serde_json::json!({"schema_version":1,
+        "providers":{"a":member("a",a.addr),"b":member("b",b.addr),
+            "clf":{"name":"clf","protocol":"openai","base_url":format!("http://{clf_addr}/api"),"api_key":"synthetic-clf","models":["m"]}},
+        "groups":{"g":{"name":"g","strategy":"failover","classifier":"clf/m",
+            "rules":[{"use":"b/m","intent":"followup"}],
+            "targets":[{"provider":"a","model":"m"},{"provider":"b","model":"m"}]}},
+        "agent_routes":{}});
+    fs::write(
+        dir.join("magpie.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let (mut gw, addr) = gateway(home.path());
+    let status = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{addr}/v1/messages"))
+        .json(&classify_body("/v1/messages", "g", "chat rid:c1", false))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    let _ = gw.kill();
+    let _ = gw.wait();
+    assert_eq!(status, 200);
+    assert_eq!(
+        *lines.lock().unwrap(),
+        ["POST /api/v1/chat/completions HTTP/1.1"]
+    );
+    assert_eq!(
+        log.lock().unwrap().last().map(|(_, n)| n.as_str()),
+        Some("b"),
+        "the Chat label must route to the rule target"
+    );
+}

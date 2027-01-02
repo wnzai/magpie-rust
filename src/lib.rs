@@ -4717,11 +4717,15 @@ async fn classify_group_intent(
         return None;
     }
     let path = match provider.protocol {
-        registry::Protocol::Anthropic => "v1/messages",
-        registry::Protocol::Openai => "v1/chat/completions",
-        registry::Protocol::OpenaiResponses => "v1/responses",
+        registry::Protocol::Anthropic => "/v1/messages",
+        registry::Protocol::Openai => "/v1/chat/completions",
+        registry::Protocol::OpenaiResponses => "/v1/responses",
     };
-    let url = upstream_url(&provider.base_url).ok()?.join(path).ok()?;
+    // Join as every other request does: `Url::join` would drop the base's
+    // last path segment (`https://host/api` became `https://host/v1/...`)
+    // and keep `/v1` under a versioned base such as `/api/paas/v4`.
+    let base = upstream_url(&provider.base_url).ok()?;
+    let url = registry::join_upstream_url(&base, path);
     let safe_text: std::borrow::Cow<'_, str> = match privacy {
         Some(vault) if !provider.privacy.skips_redaction() => {
             std::borrow::Cow::Owned(vault.redact_display(text))
@@ -4771,11 +4775,7 @@ async fn classify_group_intent(
         return None;
     }
     let value: Value = serde_json::from_slice(&bytes).ok()?;
-    let raw = value["content"][0]["text"]
-        .as_str()
-        .or_else(|| value["output_text"].as_str())
-        .or_else(|| value["text"].as_str())?
-        .trim();
+    let raw = classifier_reply_text(&value)?;
     labels
         .into_iter()
         .find(|label| raw == *label)
@@ -4783,6 +4783,25 @@ async fn classify_group_intent(
 }
 
 const CLASSIFIER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The label text of a classifier reply in the provider's own shape:
+/// Messages `content[0].text`, Chat `choices[0].message.content`, Responses
+/// `output_text` or the first `output_text` part of its `output` items.
+fn classifier_reply_text(value: &Value) -> Option<&str> {
+    value["content"][0]["text"]
+        .as_str()
+        .or_else(|| value["choices"][0]["message"]["content"].as_str())
+        .or_else(|| value["output_text"].as_str())
+        .or_else(|| {
+            value["output"].as_array()?.iter().find_map(|item| {
+                item["content"].as_array()?.iter().find_map(|part| {
+                    (part["type"] == "output_text").then(|| part["text"].as_str())?
+                })
+            })
+        })
+        .or_else(|| value["text"].as_str())
+        .map(str::trim)
+}
 
 /// Text of the current user turn, for the intent classifier only.
 ///
