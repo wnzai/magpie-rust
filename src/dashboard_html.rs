@@ -473,18 +473,18 @@ const $=id=>document.getElementById(id);
 const MCP_CLIENTS=[["all","All"],["claude","Claude"],["codex","Codex"],["opencode","OpenCode"],["gemini","Gemini"],["cursor","Cursor"],["openwork","OpenWork"]];
 const AGENTS=[["claude","Claude Code","anthropic"],["codex","Codex","openai-responses"],["opencode","OpenCode","openai"],["gemini","Gemini CLI","gemini"]];
 const PRESETS=[
-  ["anthropic","Anthropic","A","https://api.anthropic.com","claude-sonnet-4-6","ANTHROPIC_API_KEY"],
-  ["openai","OpenAI","O","https://api.openai.com","gpt-5.5","OPENAI_API_KEY"],
-  ["deepseek","DeepSeek","D","https://api.deepseek.com","deepseek-chat","DEEPSEEK_API_KEY"],
-  ["gemini","Gemini","G","https://generativelanguage.googleapis.com/v1beta/openai","gemini-2.5-pro","GEMINI_API_KEY"],
-  ["openrouter","OpenRouter","R","https://openrouter.ai/api","anthropic/claude-sonnet-4-6","OPENROUTER_API_KEY"],
-  ["kimi","Kimi","K","https://api.moonshot.cn","kimi-k2.5","MOONSHOT_API_KEY"],
-  ["glm","GLM","Z","https://open.bigmodel.cn/api/paas/v4","glm-5","ZHIPU_API_KEY"],
-  ["minimax","MiniMax","M","https://api.minimaxi.com","MiniMax-M1","MINIMAX_API_KEY"],
-  ["qwen","Qwen","Q","https://dashscope.aliyuncs.com/compatible-mode","qwen-plus","DASHSCOPE_API_KEY"],
-  ["siliconflow","SiliconFlow","S","https://api.siliconflow.cn","deepseek-ai/DeepSeek-V3","SILICONFLOW_API_KEY"],
-  ["volcengine","Volcengine","V","https://ark.cn-beijing.volces.com/api/v3","doubao-1-5-pro-32k","ARK_API_KEY"],
-  ["ollama","Ollama","L","http://127.0.0.1:11434","qwen3-coder",""]
+  ["anthropic","Anthropic","A","api.anthropic.com","claude-sonnet-4-6","ANTHROPIC_API_KEY"],
+  ["openai","OpenAI","O","api.openai.com","gpt-5.5","OPENAI_API_KEY"],
+  ["deepseek","DeepSeek","D","api.deepseek.com","deepseek-chat","DEEPSEEK_API_KEY"],
+  ["gemini","Gemini","G","generativelanguage.googleapis.com/v1beta/openai","gemini-2.5-pro","GEMINI_API_KEY"],
+  ["openrouter","OpenRouter","R","openrouter.ai/api","anthropic/claude-sonnet-4-6","OPENROUTER_API_KEY"],
+  ["kimi","Kimi","K","api.moonshot.cn","kimi-k2.5","MOONSHOT_API_KEY"],
+  ["glm","GLM","Z","open.bigmodel.cn/api/paas/v4","glm-5","ZHIPU_API_KEY"],
+  ["minimax","MiniMax","M","api.minimaxi.com","MiniMax-M1","MINIMAX_API_KEY"],
+  ["qwen","Qwen","Q","dashscope.aliyuncs.com/compatible-mode","qwen-plus","DASHSCOPE_API_KEY"],
+  ["siliconflow","SiliconFlow","S","api.siliconflow.cn","deepseek-ai/DeepSeek-V3","SILICONFLOW_API_KEY"],
+  ["volcengine","Volcengine","V","ark.cn-beijing.volces.com/api/v3","doubao-1-5-pro-32k","ARK_API_KEY"],
+  ["ollama","Ollama","L","127.0.0.1:11434","qwen3-coder",""]
 ];
 // Language indices: 0=en, 1=zh-CN, 2=zh-TW, 3=ja
 const labels={
@@ -859,9 +859,8 @@ function renderLivePulse(){
     el.innerHTML=`<div class="live-idle" data-testid="live-idle"><span class="dot"></span><span>${esc(t("liveIdleRecent"))} ${fmtTime(latest.time_unix_ms)} · ${esc(str(latest.client)||str(latest.agent)||"Generic")} · ${esc(str(latest.status)||"—")} · ${fmtTok(tok)} tok</span></div>`;
   }else{
     const listen=str(obj(obj(statusData).config).listen);
-    const proto=typeof location!=="undefined"&&location.protocol?location.protocol:"http:";
-    const origin=listen?proto+"//"+listen:(typeof location!=="undefined"&&location.origin?location.origin:"");
-    el.innerHTML=`<div class="live-idle" data-testid="live-idle"><span class="dot"></span><span>${esc(t("liveIdleEmpty"))}</span>${origin?`<code class="prov-cmd">ANTHROPIC_BASE_URL=${esc(origin)}</code>`:""}</div>`;
+    const address=listen||(typeof location!=="undefined"?location.host:"");
+    el.innerHTML=`<div class="live-idle" data-testid="live-idle"><span class="dot"></span><span>${esc(t("liveIdleEmpty"))}</span>${address?`<code class="prov-cmd">${esc(address)}</code>`:""}</div>`;
   }
 }
 
@@ -1637,7 +1636,7 @@ mod tests {
         assert_eq!(rows.len(), crate::registry::PRESETS.len());
         for ([id, _, _, url, model, env], spec) in rows.iter().zip(crate::registry::PRESETS) {
             assert_eq!(id, spec.name);
-            assert_eq!(url, spec.base_url);
+            assert_eq!(url, spec.base_url.split_once("://").unwrap().1);
             assert_eq!(model, spec.default_model);
             assert_eq!(env, spec.default_env.unwrap_or_default());
         }
