@@ -2276,8 +2276,8 @@ fn prepare_registry_write(
     }
     .map_err(|e| e.to_string())?;
     data.push(b'\n');
-    let (tmp, target) = crate::paths::prepare_write(path, &data, Some(0o600))
-        .map_err(|e| crate::paths::display_io_error(&e, path))?;
+    let (tmp, target) =
+        stage_registry(path, &data).map_err(|e| crate::paths::display_io_error(&e, path))?;
     Ok(PreparedRegistryWrite {
         tmp,
         target,
@@ -2568,9 +2568,23 @@ fn write_document(path: &Path, document: &impl Serialize) -> Result<PathBuf, Str
     write_registry_bytes(path, &data)
 }
 
+fn stage_registry(path: &Path, data: &[u8]) -> io::Result<(tempfile::NamedTempFile, PathBuf)> {
+    // Only linked registries need a mode decision. Inspect the final document
+    // so raw edits and first-time OAuth imports get the same policy as save().
+    crate::paths::prepare_write_with_link_policy(path, data, Some(0o600), || {
+        serde_json::from_slice::<Registry>(data).is_ok_and(|reg| {
+            reg.upstream_proxy.is_none()
+                && reg
+                    .providers
+                    .values()
+                    .all(|p| p.api_key.is_none() && p.api_keys.is_empty() && p.oauth.is_none())
+        })
+    })
+}
+
 fn write_registry_bytes(path: &Path, data: &[u8]) -> Result<PathBuf, String> {
-    let (tmp, target) = crate::paths::prepare_write(path, data, Some(0o600))
-        .map_err(|e| crate::paths::display_io_error(&e, path))?;
+    let (tmp, target) =
+        stage_registry(path, data).map_err(|e| crate::paths::display_io_error(&e, path))?;
     retry_persist_loop(
         tmp,
         WINDOWS_FS_MAX_RETRIES,
@@ -3955,6 +3969,41 @@ pub fn run_profile(cmd: ProfileCmd, home: Option<PathBuf>) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_registry_stages_oauth_and_key_pools_privately() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("shared");
+        let path = tmp.path().join("magpie.json");
+        fs::write(&target, "{}").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink("shared", &path).unwrap();
+        for (key, value) in [
+            ("api_keys", serde_json::json!(["placeholder"])),
+            (
+                "oauth",
+                serde_json::json!({"provider":"codex","refresh_token":"placeholder"}),
+            ),
+        ] {
+            let mut doc = serde_json::json!({"providers":{"demo":{
+                "name":"demo","protocol":"openai","base_url":"https://example.invalid"
+            }}});
+            doc["providers"]["demo"][key] = value;
+            let data = serde_json::to_vec(&doc).unwrap();
+            assert!(serde_json::from_slice::<Registry>(&data).is_ok());
+            let (file, _) = stage_registry(&path, &data).unwrap();
+            assert_eq!(
+                file.as_file().metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+    }
 
     #[test]
     fn round_robin_respects_weights_and_includes_all_failover_backups() {
