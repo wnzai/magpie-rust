@@ -10,6 +10,8 @@ Use a trusted local package, review its imports, and keep one home directory thr
 magpie-rust plugin host inspect ./package --json
 ~~~
 
+The host checks `exports["./server"]`, `main`, `exports["."]`, root `exports`, then index files. It trims surrounding whitespace in these manifest paths and understands string, `import` and `default` targets. If an older release picked a fallback entry, review the newly selected file and digest before trusting it again. For a command-only MCP package, review its command separately and use `magpie-rust mcp add`.
+
 Read the selected entry, declared capabilities, permissions and limitations. A listed host is a possible way to load that file. Only a live call verifies behavior. For packages with a separate page or server, select the middleware explicitly on **both** inspection and approval. Review the new digest before continuing.
 
 ~~~sh
