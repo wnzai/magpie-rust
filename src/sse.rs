@@ -960,6 +960,34 @@ impl<'de> de::Deserialize<'de> for NonEmptyStrFlag {
     }
 }
 
+// Value keeps the last occurrence of each key. Only a final null can
+// conceal an earlier error. Scan that uncommon case before any re-encoding.
+pub(crate) fn has_shadowed_error(raw: &[u8], value: &Value) -> bool {
+    if value.get("error") != Some(&Value::Null) {
+        return false;
+    }
+    struct ErrorScan;
+    impl<'de> Visitor<'de> for ErrorScan {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+            let mut found = false;
+            while let Some(key) = map.next_key::<Key<'de>>()? {
+                if key.as_ref() == "error" {
+                    found |= map.next_value::<NonNullFlag>()?.0;
+                } else {
+                    map.next_value::<de::IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+    de::Deserializer::deserialize_map(&mut serde_json::Deserializer::from_slice(raw), ErrorScan)
+        .unwrap_or(true)
+}
+
 struct NonNullFlag(bool);
 
 impl<'de> de::Deserialize<'de> for NonNullFlag {
@@ -2258,7 +2286,7 @@ fn numbered_message(event: &[u8], data: &[u8]) -> Option<Chunk> {
         "message_delta" => crate::usage::number_message_usage(&mut value, true),
         _ => false,
     };
-    if !changed {
+    if !changed || has_shadowed_error(data, &value) {
         return None;
     }
     let mut bytes = Vec::with_capacity(event.len());

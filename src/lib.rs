@@ -4385,6 +4385,7 @@ async fn check_upstream_body(
     path: &str,
     sse: bool,
     has_backup: bool,
+    mode: Option<bridge::Mode>,
 ) -> CheckedBody {
     let mut tokens = usage::Tokens::from_headers(response.headers());
     if sse {
@@ -4405,6 +4406,14 @@ async fn check_upstream_body(
             tokens.update(body);
             CheckedBody::Failure("upstream_error_in_200", tokens)
         };
+    }
+    if matches!(
+        mode,
+        Some(bridge::Mode::GeminiToMessages | bridge::Mode::GeminiToChat)
+    ) && sse::has_shadowed_error(&bytes, &parsed)
+    {
+        tokens.update(usage::Tokens::from_json(&parsed));
+        return CheckedBody::Failure("invalid_bridge_json", tokens);
     }
     if path.split('?').next() == Some("/v1/messages")
         && usage::number_message_usage(&mut parsed, false)
@@ -7451,6 +7460,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             &cand_path,
                             resp_is_sse,
                             next_meta.is_some(),
+                            cand_mode,
                         )
                         .await
                         {
@@ -8584,6 +8594,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             req_path,
                             resp_is_sse,
                             next.is_some(),
+                            active_mode,
                         )
                         .await
                         {
