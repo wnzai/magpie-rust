@@ -114,6 +114,7 @@ impl RateLimitWindow {
 
 const MAX_TRACKED_PROVIDERS: usize = 64;
 const MAX_COOLDOWN_ENTRIES: usize = 256;
+pub const DEFAULT_RETRY_AFTER_CAP_SECS: u64 = 600;
 /// Upper bound on HTTP 429 `Retry-After` cooldowns (1 hour) so a huge or
 /// malformed header cannot permanently blackhole an account.
 pub const MAX_COOLDOWN_SECS: u64 = 3_600;
@@ -354,12 +355,46 @@ impl CooldownSlot {
 }
 
 /// Bounded account and model cooldowns. Expired history is evicted first.
-#[derive(Default)]
 pub struct CooldownStore {
+    pub(crate) retry_after_cap_secs: u64,
     entries: Mutex<BTreeMap<String, CooldownSlot>>,
 }
 
+impl Default for CooldownStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_RETRY_AFTER_CAP_SECS)
+    }
+}
+
 impl CooldownStore {
+    pub(crate) fn new(retry_after_cap_secs: u64) -> Self {
+        Self {
+            retry_after_cap_secs,
+            entries: Mutex::default(),
+        }
+    }
+
+    // Apply before either passthrough or translation. Some SDKs prefer milliseconds.
+    pub(crate) fn cap_retry_headers(&self, headers: &mut HeaderMap, now: u128) {
+        let cap = self.retry_after_cap_secs;
+        if headers.get_all("retry-after").iter().any(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| parse_retry_after_ms(s, now, u64::MAX))
+                .is_some_and(|ms| ms > cap * 1000)
+        }) {
+            headers.insert("retry-after", cap.into());
+        }
+        if headers.get_all("retry-after-ms").iter().any(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .is_some_and(|ms| ms > (cap * 1000) as f64)
+        }) {
+            headers.insert("retry-after-ms", (cap * 1000).into());
+        }
+    }
+
     pub fn record_429(
         &self,
         key: &str,
@@ -386,7 +421,7 @@ impl CooldownStore {
         // A missing, zero or malformed wait cannot change the scope of
         // a refusal. Only infer a duration for a known model limit.
         let vendor_ms = header_str(headers, &["retry-after"])
-            .and_then(|raw| parse_retry_after_ms(raw, now_ms, MAX_COOLDOWN_MS));
+            .and_then(|raw| parse_retry_after_ms(raw, now_ms, self.retry_after_cap_secs * 1000));
         if vendor_ms.is_none() && model.is_none() {
             return None;
         }
@@ -1426,6 +1461,28 @@ mod tests {
             "Claude Code"
         );
         assert_eq!(normalize_client("unknown", Some("curl/8.7.1")), "Generic");
+    }
+
+    #[test]
+    fn retry_cap_bounds_both_client_hints_and_account_wait() {
+        let store = CooldownStore::new(17);
+        for wait in ["3600", "17.01", "Fri, 25 Dec 2026 12:01:30 GMT"] {
+            let mut h = HeaderMap::new();
+            h.insert("retry-after", HeaderValue::from_static(wait));
+            h.insert("retry-after-ms", HeaderValue::from_static("3600000"));
+            let cd = store
+                .record_429_at("acct", "acct", None, None, None, &h, 0)
+                .unwrap();
+            assert_eq!(cd.until_unix_ms, 17000);
+            store.cap_retry_headers(&mut h, 0);
+            assert_eq!(h["retry-after"], "17");
+            assert_eq!(h["retry-after-ms"], "17000");
+        }
+        let mut h = HeaderMap::new();
+        h.insert("retry-after", HeaderValue::from_static("2.5"));
+        store.cap_retry_headers(&mut h, 0);
+        assert_eq!(h["retry-after"], "2.5");
+        assert!(!h.contains_key("retry-after-ms"));
     }
 
     #[test]

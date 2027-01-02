@@ -2213,7 +2213,7 @@ impl Events {
         let v: V = serde_json::from_str(&data).ok()?;
         self.push_value(v)
     }
-    /// Ends the Messages stream at `[DONE]`, once the Chat stream said why
+    /// Ends the Messages stream at `[DONE]` or EOF, once the Chat stream said why
     /// it stopped.
     fn finish(&mut self) -> Option<String> {
         let mut out = String::new();
@@ -2384,15 +2384,23 @@ pub fn stream(
         pin_mut!(input);
         let mut state = Events::default();
         let mut upstream_err: Option<io::Error> = None;
-        while let Some(item) = input.next().await {
-            let mut chunk = match item {
-                Ok(chunk) => chunk,
-                Err(err) => {
+        loop {
+            // A clean EOF can replace [DONE], but never an invalid frame or I/O error.
+            // Use the same finalizer so trailing usage and tool checks are preserved.
+            let (mut chunk, out) = match input.next().await {
+                Some(Ok(mut chunk)) => {
+                    let Some(out) = state.push_chunk(&mut chunk) else { break };
+                    (chunk, out)
+                }
+                Some(Err(err)) => {
                     upstream_err = Some(err);
                     break;
                 }
+                None => {
+                    let Some(out) = state.finish() else { break };
+                    (Chunk::from(Bytes::new()), out)
+                }
             };
-            let Some(out) = state.push_chunk(&mut chunk) else { break };
             chunk.bytes = out.into();
             yield Ok(chunk);
             if state.done { return }
@@ -6807,14 +6815,26 @@ mod tests {
     #[tokio::test]
     async fn errors_and_truncation_cannot_emit_success() {
         let start=Bytes::from_static(br#"data: {"id":"i","model":"m","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#);
-        for suffix in [
-            vec![],
-            vec![Err(io::Error::other("disconnect"))],
-            vec![Ok(Chunk::from(Bytes::from_static(
-                br#"data: {"error":{"message":"private"}}"#,
-            )))],
+        let complete = stream(futures_util::stream::iter([Ok(Chunk::from(start.clone()))]))
+            .collect::<Vec<_>>()
+            .await;
+        assert!(complete.iter().all(Result::is_ok));
+        assert!(
+            String::from_utf8_lossy(&complete.last().unwrap().as_ref().unwrap().bytes)
+                .contains("message_stop")
+        );
+        let unfinished = Bytes::from_static(br#"data: {"id":"i","model":"m","choices":[{"delta":{"content":"ok"},"finish_reason":null}]}"#);
+        for (first, suffix) in [
+            (unfinished, vec![]),
+            (start.clone(), vec![Err(io::Error::other("disconnect"))]),
+            (
+                start,
+                vec![Ok(Chunk::from(Bytes::from_static(
+                    br#"data: {"error":{"message":"private"}}"#,
+                )))],
+            ),
         ] {
-            let chunks = std::iter::once(Ok(Chunk::from(start.clone()))).chain(suffix);
+            let chunks = std::iter::once(Ok(Chunk::from(first))).chain(suffix);
             let result = stream(futures_util::stream::iter(chunks))
                 .collect::<Vec<_>>()
                 .await;

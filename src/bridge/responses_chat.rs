@@ -600,12 +600,23 @@ pub fn chat_to_responses_stream(
         pin_mut!(input);
         let mut state=ChatResponsesEvents{previous_response_id,..Default::default()};
         let mut upstream_err=None;
-        while let Some(item)=input.next().await {
-            let mut chunk=match item {
-                Ok(c)=>c,
-                Err(e)=>{upstream_err=Some(e);break}
+        loop {
+            // A clean EOF can replace [DONE], but never an invalid frame or I/O error.
+            // Use the same finalizer so trailing usage and tool checks are preserved.
+            let (mut chunk, out) = match input.next().await {
+                Some(Ok(chunk)) => {
+                    let Some(out) = state.push(&chunk.bytes) else { break };
+                    (chunk, out)
+                }
+                Some(Err(err)) => {
+                    upstream_err = Some(err);
+                    break;
+                }
+                None => {
+                    let Some(out) = state.finish() else { break };
+                    (Chunk::from(Bytes::new()), out)
+                }
             };
-            let Some(out)=state.push(&chunk.bytes) else {break};
             chunk.bytes=out.into();
             if let Some(resp)=state.completed_response.take() {
                 chunk.completed_response=Some(resp);
@@ -979,7 +990,7 @@ mod tests {
     }
     #[tokio::test]
     async fn truncated_chat_is_not_a_completed_response() {
-        let bytes=Bytes::from_static(b"data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n");
+        let bytes=Bytes::from_static(b"data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n");
         let input = futures_util::stream::iter([Ok(Chunk::from(bytes))]);
         let result = chat_to_responses_stream(input, None)
             .collect::<Vec<_>>()
@@ -1281,7 +1292,9 @@ mod tests {
         let out1 = chat_to_responses_stream(futures_util::stream::iter(make_chunks()), None)
             .collect::<Vec<_>>()
             .await;
-        let out2 = chat_to_responses_stream(futures_util::stream::iter(make_chunks()), None)
+        let mut eof = make_chunks();
+        eof.pop(); // Usage follows the last choice, without [DONE].
+        let out2 = chat_to_responses_stream(futures_util::stream::iter(eof), None)
             .collect::<Vec<_>>()
             .await;
         assert!(out1.iter().all(Result::is_ok));
